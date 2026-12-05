@@ -20,7 +20,7 @@ More detail:
 
 ## Requirements
 
-- dsh `^0.2.1-alpha.2 || ^0.2.2-0` with the dsh-superagent plugin. The Source registers through dsh-superagent's `orchestrator` service.
+- dsh `^0.2.2-rc.5 || ^0.2.3-alpha.3` with the dsh-superagent plugin. The Source registers through dsh-superagent's `orchestrator` service.
 - For chain mode: dsh-superagent from commit `e16b265` (lkshrk/dsh-superagent), whose Source context offers `admits`. On an older one, nobody can start or stop a chain, and health says so.
 - Node.js `^22.19.0 || >=24.0.0`.
 - A Linear OAuth app that uses the client credentials grant and acts as an app user. See [The Linear app](docs/linear-integration.md#the-linear-app).
