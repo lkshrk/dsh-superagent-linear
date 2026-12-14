@@ -35,7 +35,7 @@
     "node": "^22.19.0 || >=24.0.0",
     "dsh": "^0.2.2-rc.5 || ^0.2.3-alpha.3 || ^0.3.0-rc.1"
   },
-  "packageManager": "pnpm@11.29.0",
+  "packageManager": "pnpm@11.29.1",
   "dependencies": {
     "zod": "4.6.7"
   },
