@@ -153,7 +153,7 @@ Only `meta.issueUrl` and `DSH_SUPERAGENT_LINEAR_ISSUE_URL` are always the Issue'
 
 ## Webhook
 
-`src/webhook.ts` serves `POST /hooks/linear` on DSH's web server when DSH provides the optional `webServer` service. Without it, the Source polls only. A DSH that cannot inject optional services gets a log line saying the route is not served.
+`src/webhook.ts` serves `POST /hooks/linear` on DSH's web server when DSH provides the optional `webServer` service. It registers with `auth: 'anonymous'`, because DSH requires a sign-in on routes by default and Linear can't sign in. Without the service, the Source polls only. A DSH that cannot inject optional services gets a log line saying the route is not served.
 
 A delivery does not carry work into the Source. A valid one only wakes the polling loop, which then reads sessions and prompts from the API.
 

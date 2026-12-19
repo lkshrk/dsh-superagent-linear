@@ -6,7 +6,7 @@ import type { SourceContext, SourceHost } from './types.ts'
 import { WEBHOOK_PATH, Waker, handleWebhook } from './webhook.ts'
 
 interface WebServer {
-  register(route: { kind: 'exact'; path: string; handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> }): () => void
+  register(route: { kind: 'exact'; path: string; auth: 'required' | 'anonymous'; handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> }): () => void
 }
 interface PluginContext {
   orchestrator: SourceHost
@@ -39,7 +39,7 @@ export function apply(ctx: PluginContext): void {
   })
   if (!ctx.inject) console.log(`${name}: this DSH cannot inject optional services, so ${WEBHOOK_PATH} is not served`)
   ctx.inject?.(['webServer'], child => {
-    child.effect(() => child.webServer!.register({ kind: 'exact', path: WEBHOOK_PATH, handler: (req, res) => handleWebhook(req, res, {
+    child.effect(() => child.webServer!.register({ kind: 'exact', path: WEBHOOK_PATH, auth: 'anonymous', handler: (req, res) => handleWebhook(req, res, {
       secretFile: () => source?.config<LinearConfig>(SOURCE)?.webhookSecretFile ?? '', wake: () => { waker.wake() } }) }),
     `linear: ${WEBHOOK_PATH} route`)
   })
