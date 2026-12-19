@@ -2869,4 +2869,15 @@ describe('plugin', () => {
     expect(unregister).toHaveBeenCalled()
     expect(h.ctx.report).toHaveBeenCalledWith('linear', { state: 'paused', detail: 'Waiting for the deployment check' })
   })
+
+  it('serves the webhook without a sign-in, since Linear authenticates by signature', () => {
+    const route = vi.fn(() => () => {})
+    const h = context()
+    const effect = (execute: () => unknown) => { execute() }
+    const ctx = { orchestrator: { sources: { register: () => () => {} }, context: () => ({ ...h.ctx, configured: () => false }) },
+      effect: () => {},
+      inject: (_: string[], use: (child: Parameters<typeof apply>[0]) => void) => { use({ ...ctx, effect, webServer: { register: route } }) } }
+    apply(ctx)
+    expect(route).toHaveBeenCalledWith(expect.objectContaining({ kind: 'exact', path: '/hooks/linear', auth: 'anonymous' }))
+  })
 })

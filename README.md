@@ -255,7 +255,7 @@ Started sub-issues then get a stop Trigger, and the epic's session gets the reas
 
 With `webhookSecretFile` set, `POST /hooks/linear` on DSH's web server takes Linear's deliveries. The route needs DSH's optional `webServer` service; without it the Source polls only. A valid delivery only wakes the polling loop for an immediate round. Intake still reads the Linear API.
 
-The plugin checks each delivery's `Linear-Signature` and does no other authentication. Expose only that path publicly. See [Webhook](docs/linear-integration.md#webhook).
+The route opts out of DSH's sign-in (`auth: 'anonymous'`); the plugin checks each delivery's `Linear-Signature` and does no other authentication. Expose only that path publicly. See [Webhook](docs/linear-integration.md#webhook).
 
 Keep the app's webhook enabled with agent session events, also when you rely on polling. Linear may not open agent sessions for an app whose webhook is off; this is Linear's behaviour, not something the Source checks.
 
