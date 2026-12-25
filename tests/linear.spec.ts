@@ -3299,7 +3299,7 @@ describe('progress', () => {
     expect((await w.round(ticket, person('answer'))).said).toEqual([])
     expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.'], ['thought', `CI on [Pull request #41](${URL}) at aaaaaaa failed: 1 of 3 checks.`]])
     checks('aaaaaaaaaa', 0)
-    expect((await w.round()).said).toEqual([])
+    expect((await w.round()).said).toEqual([['thought', `CI on [Pull request #41](${URL}) at aaaaaaa passed.`]])
     checks('bbbbbbbbbb', 0)
     expect((await w.round(ticket, person('review'))).said).toEqual([['response', `CI on [Pull request #41](${URL}) at bbbbbbb passed.`]])
     expect((await w.round()).said).toEqual([])
@@ -3391,6 +3391,34 @@ describe('progress', () => {
     await w.round()
     w.threads['github:41'] = { url: URL, checks: { head: 'aaaaaaaaaa', total: 1, failed: 0, running: 0 } }
     expect((await w.round(ticket, { stage: 'idle' })).said).toEqual([['response', expect.stringContaining('passed')]])
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.']])
+    expect((await w.round(ticket, { stage: 'idle' })).said).toEqual([])
+    expect((await w.round(ticket, WORKING)).said).toEqual([])
+  })
+
+  it('says that work goes on after a pull request was announced while no worker ran', async () => {
+    const w = progressing({ threads: { 'github:41': { url: URL } } })
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    ticket.follows = [{ thread: 'github:41', own: true }]
+    expect((await w.round(ticket, { stage: 'idle' })).said).toEqual([['response', expect.stringMatching(/^Opened /)]])
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.']])
+  })
+
+  it('says each new CI outcome of the same commit, and nothing when only the number of checks grows', async () => {
+    const w = progressing({ threads: { 'github:41': { url: URL } } })
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    ticket.follows = [{ thread: 'github:41', own: true }]
+    await w.round()
+    const result = async (total: number, failed: number) => {
+      w.threads['github:41'] = { url: URL, checks: { head: 'aaaaaaaaaa', total, failed, running: 0 } }
+      return (await w.round()).said.map(([, body]) => /(passed|failed)/.exec(body!)![0])
+    }
+    expect([await result(1, 0), await result(2, 0), await result(3, 1), await result(3, 0), await result(3, 1)])
+      .toEqual([['passed'], [], ['failed'], ['passed'], ['failed']])
   })
 
   it('does not ask a question without a default again', async () => {

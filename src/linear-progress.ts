@@ -7,7 +7,7 @@ export const PROGRESS_KEYS = { cursor: 'linear-stage-cursor', tickets: 'linear-p
 const PAGE = 500
 
 type Shown = 'queued' | 'working' | 'asking' | 'stuck' | 'review'
-/** `since` and `step` number the activities; `pulls` lists the Threads announced as opened, `checks` the commit whose CI was announced, by Thread. */
+/** `since` and `step` number the activities; `pulls` lists the Threads announced as opened, `checks` the commit and CI outcome announced, by Thread. */
 export interface Progress { since: string; step: number; stage?: TicketStage; shown?: Shown; started?: boolean; pulls: string[]; checks: Record<string, string> }
 
 function shownFor(stage: TicketStage | undefined, position: number): Shown | undefined {
@@ -44,12 +44,13 @@ function finishedChecks(ctx: SourceContext, thread: string): Checks | undefined 
   const checks = ctx.threads.get(thread)?.meta.checks
   return isChecks(checks) && checks.total > 0 && checks.running === 0 ? checks : undefined
 }
+const outcome = (checks: Checks) => `${checks.head}:${checks.failed ? 'failed' : 'passed'}`
 const openPulls = (ticket: Ticket) => (ticket.follows ?? []).filter(follow => follow.own && !follow.closed).map(follow => follow.thread)
 
 /** Takes a ticket from before the first round as shown at its `stage`, so an update does not announce old news. */
 function alreadyShown(ctx: SourceContext, ticket: Ticket, since: string, stage: TicketStage | undefined, position: number): Progress {
   const pulls = openPulls(ticket)
-  const checks = pulls.flatMap(thread => { const done = finishedChecks(ctx, thread); return done ? [[thread, done.head] as const] : [] })
+  const checks = pulls.flatMap(thread => { const done = finishedChecks(ctx, thread); return done ? [[thread, outcome(done)] as const] : [] })
   return { since, step: 0, ...stage ? { stage } : {}, shown: shownFor(stage, position) ?? 'working', started: true, pulls, checks: Object.fromEntries(checks) }
 }
 
@@ -104,6 +105,8 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
     // Linear takes a session's state from its last activity: news must not cover a question, nor reopen a finished turn.
     if (!progress.stage || progress.shown === 'asking' || progress.shown === 'stuck') continue
     const type = progress.shown === 'review' || progress.stage.stage === 'idle' ? 'response' : 'thought'
+    // News while no worker runs finishes the turn in the session, so the next start has to be said.
+    const finishTurn = () => { if (type === 'response') progress.shown = 'review' }
     for (const thread of openPulls(ticket)) {
       const url = ctx.threads.get(thread)?.meta.url
       const label = pullLabel(ctx, ticket, origin, thread)
@@ -111,13 +114,16 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
       if (!progress.pulls.includes(thread)) {
         if (!await post(`pull:${thread}`, { type, body: `Opened [${label}](${url}).` })) break
         progress.pulls.push(thread)
+        finishTurn()
         save()
       }
       const checks = finishedChecks(ctx, thread)
-      if (!checks || progress.checks[thread] === checks.head) continue
+      if (!checks || progress.checks[thread] === outcome(checks)) continue
       const result = checks.failed ? `failed: ${checks.failed} of ${checks.total} checks` : 'passed'
-      if (!await post(`checks:${thread}:${checks.head}`, { type, body: `CI on [${label}](${url}) at ${checks.head.slice(0, 7)} ${result}.` })) break
-      progress.checks[thread] = checks.head
+      if (!await post(`checks:${thread}:${progress.since}:${progress.step}:${outcome(checks)}`, { type, body: `CI on [${label}](${url}) at ${checks.head.slice(0, 7)} ${result}.` })) break
+      progress.checks[thread] = outcome(checks)
+      progress.step++
+      finishTurn()
       save()
     }
   }

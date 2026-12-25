@@ -112,10 +112,10 @@ The mapping from activity to state follows Linear's description of the activity 
 | Its worker went on with a question's default and ended its turn unanswered | An `elicitation` that repeats the question and names the default, in the session of the message that raised it, else where the ticket started | `tickets.changed`, `attention.default` on the ticket |
 | Its worker is blocked or failed, without a question | An `error` that asks the person to write in the session | `tickets.changed` |
 | It opened a pull request | "Opened Pull request #12." with a link | `tickets.changed` |
-| Every check on that pull request's head commit finished | "CI on Pull request #12 at 1a2b3c4 passed.", or how many checks failed; once per commit | `tickets.changed`, `meta.checks` on the pull request's Thread |
+| Every check on that pull request's head commit finished | "CI on Pull request #12 at 1a2b3c4 passed.", or how many checks failed; again when the outcome on that commit changes | `tickets.changed`, `meta.checks` on the pull request's Thread |
 
 - A question or result is dsh-superagent's own message. It marks a question with `question` on the message: `waits` goes out as an `elicitation`; `continues`, for a question whose default the worker follows, as a `response` with the signal `continue`, so that the session stays `active`. Without that mark a question goes out as a plain `response`.
-- While the session waits for a person, news about the pull request is held back, as it would hide the question. After a result, or while no worker runs, it goes out as a `response`, so that the session stays `complete`.
+- While the session waits for a person, news about the pull request is held back, as it would hide the question. After a result, or while no worker runs, it goes out as a `response`, so that the session stays `complete`. The next start is then announced with "Working again.".
 - Tickets already open when the Source first runs with this get no messages about what happened before. Their current stage is read once, so that news does not hide a question they wait on.
 - The text of a question names its default because dsh-superagent's prompts ask for it; the Source sends that text unchanged.
 

@@ -197,7 +197,7 @@ All keys live in the Source context's state store.
 | `linear-completed:<ticket>` | The Issue was completed after a merge. |
 | `linear-followed-tickets` | Tickets whose pull requests are followed. |
 | `linear-stage-cursor` | Up to where ticket changes were read. |
-| `linear-progress` | Per open ticket, its stage, what its session shows, and the pull requests and commits already announced. |
+| `linear-progress` | Per open ticket, its stage, what its session shows, and the pull requests, commits and CI outcomes already announced. |
 | `linear-delegation`, `linear-delegation-checked` | Delegate state per ticket and the last check time. |
 | `linear-closing-tickets` | Tickets whose Issue is watched for a close. |
 | `linear-chain:<epic>`, `linear-chains` | Chain records and the active list. |
