@@ -3452,7 +3452,7 @@ describe('progress', () => {
   describe('a question answered elsewhere', () => {
     const input = (triggerId: string, at: string) => ({ kind: 'trigger', triggerId, at, human: true as const })
     const ASKED = '2026-11-12T10:01:00.000Z', LATER = '2026-11-12T10:02:00.000Z', LAST = '2026-11-12T10:03:00.000Z'
-    async function asking(attention: Partial<NonNullable<Ticket['attention']>> = {}, raisedIn = 'linear') {
+    async function asking(attention: Partial<NonNullable<Ticket['attention']>> = {}, raisedIn = 'linear', stage = person('answer')) {
       const w = progressing()
       await w.round()
       const ticket = w.ticket()
@@ -3463,7 +3463,7 @@ describe('progress', () => {
       ticket.assignments = [{ report: { at: ASKED } }]
       ticket.inputs = [input('raised', T0)]
       ticket.attention = { id: 'a1', question: 'Blue or green?', ...attention }
-      expect((await w.round(ticket, person('answer'))).said).toEqual([])
+      expect((await w.round(ticket, stage)).said).toEqual([])
       return { w, ticket, says }
     }
 
@@ -3568,6 +3568,48 @@ describe('progress', () => {
       ticket.inputs!.push(input('p1', LATER))
       expect((await w.round(ticket, person('answer'))).said).toEqual([['thought', 'The question was answered in Signal: Light']])
       expect((await w.round(ticket, person('answer'))).said).toEqual([])
+    })
+
+    it('asks again, once, when the worker reports after the message and leaves the question open', async () => {
+      for (const source of ['signal', 'linear']) for (const fallback of ['Blue', undefined]) {
+        const { w, ticket, says } = await asking()
+        ticket.attention = undefined
+        await w.round(ticket, WORKING)
+        ticket.attention = { id: 'a2', question: 'Blue or green?', ...fallback ? { default: fallback } : {} }
+        await says('p1', source, 'By the way')
+        ticket.inputs!.push(input('p1', LATER))
+        const notice = source === 'signal' ? [['thought', 'The question was answered in Signal: By the way']] : []
+        expect((await w.round(ticket, fallback ? WORKING : person('answer'))).said).toEqual(notice)
+        ticket.assignments = [{ report: { at: LAST } }]
+        w.failures.count = 1
+        expect((await w.round(ticket, person('answer'))).said).toEqual([])
+        expect((await w.round()).said).toEqual([['elicitation', fallback
+          ? 'The worker finished with its default and now waits for your answer: Blue or green?\n\nIts default: Blue' : 'The worker still waits for your answer: Blue or green?']])
+        expect((await w.round(ticket, person('answer'))).said).toEqual([])
+        await says('p2', 'signal', 'Green', { at: '2026-11-12T10:04:00.000Z' })
+        ticket.inputs!.push(input('p2', '2026-11-12T10:04:00.000Z'))
+        expect((await w.round(ticket, person('answer'))).said).toEqual([['thought', 'The question was answered in Signal: Green']])
+      }
+    })
+
+    it('asks again after a report that follows an answer the worker had not read when its turn ended', async () => {
+      const { w, ticket, says } = await asking({ default: 'Blue' }, 'linear', WORKING)
+      await says('p1', 'signal', 'Hm')
+      ticket.inputs!.push(input('p1', LATER))
+      expect((await w.round(ticket, person('answer'))).said).toHaveLength(1)
+      ticket.assignments = [{ report: { at: LAST } }]
+      expect((await w.round(ticket, person('answer'))).said).toEqual([['elicitation', expect.stringMatching(/now waits for your answer/)]])
+    })
+
+    it('asks a second question raised outside Linear although the first was answered after it', async () => {
+      const { w, ticket, says } = await asking()
+      await says('review', 'github', 'x', { channel: { source: 'github', thread: 'x', address: {} } })
+      ticket.assignments = [{ report: { at: '2026-11-12T10:01:30.000Z' } }]
+      ticket.attention = { id: 'a2', question: 'Why?', default: 'Because', triggerId: 'review' }
+      await says('p1', 'signal', 'Green')
+      ticket.inputs!.push(input('p1', LATER))
+      expect((await w.round(ticket, WORKING)).said.at(0)).toEqual(['thought', 'The question was answered in Signal: Green'])
+      expect((await w.round(ticket, person('answer'))).said).toEqual([['elicitation', expect.stringMatching(/^The worker finished with its default.*Why/)]])
     })
 
     it('keeps the time a question was asked while the worker goes on and reports', async () => {
