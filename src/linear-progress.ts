@@ -103,7 +103,7 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
     }
     // Linear takes a session's state from its last activity: news must not cover a question, nor reopen a finished turn.
     if (!progress.stage || progress.shown === 'asking' || progress.shown === 'stuck') continue
-    const type = progress.shown === 'review' ? 'response' : 'thought'
+    const type = progress.shown === 'review' || progress.stage.stage === 'idle' ? 'response' : 'thought'
     for (const thread of openPulls(ticket)) {
       const url = ctx.threads.get(thread)?.meta.url
       const label = pullLabel(ctx, ticket, origin, thread)

@@ -3359,6 +3359,17 @@ describe('progress', () => {
     expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.'], ['thought', `Opened [Pull request #41](${URL}).`]])
   })
 
+  it('leaves the turn finished when CI ends while no worker runs', async () => {
+    const w = progressing({ threads: { 'github:41': { url: URL } } })
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    ticket.follows = [{ thread: 'github:41', own: true }]
+    await w.round()
+    w.threads['github:41'] = { url: URL, checks: { head: 'aaaaaaaaaa', total: 1, failed: 0, running: 0 } }
+    expect((await w.round(ticket, { stage: 'idle' })).said).toEqual([['response', expect.stringContaining('passed')]])
+  })
+
   it('does not ask a question without a default again', async () => {
     const w = progressing()
     await w.round()
