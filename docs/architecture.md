@@ -201,7 +201,7 @@ All keys live in the Source context's state store.
 | `linear-delegated-checked` | The last re-delegation check. |
 | `linear-redelegations` | Re-delegations of Issues without open sub-issues waiting to start, with the session opened for each. |
 
-Once an hour, the round drops `linear-seen:`, `linear-chain-run:`, `linear-completed:`, `linear-chain-held:`, `linear-follow-failed:` and `linear-linked:` markers older than 14 days. Markers of tickets still followed are kept. A marker stored without a time gets the current time and ages from then. Pruning needs a host whose state store lists keys (`state.keys`).
+Once an hour, the round drops `linear-seen:`, `linear-chain-run:`, `linear-completed:`, `linear-chain-held:`, `linear-follow-failed:` and `linear-linked:` markers older than 14 days. Markers of tickets still followed are kept. So are the `linear-seen:` and `linear-chain-run:` markers of the sessions and prompts read in this round, as the next round reads them again; when an item was unreadable or older pages are still unread, no marker of these two kinds is dropped. A marker stored without a time gets the current time and ages from then. Pruning needs a host whose state store lists keys (`state.keys`).
 
 ## Integration with dsh-superagent
 
