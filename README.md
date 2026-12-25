@@ -154,6 +154,7 @@ An Issue works in its project's repository when the team lists that project, els
 - A team or project on a repository the GitHub Source does not list is skipped. Health names it.
 - An Issue whose repository the GitHub Source does not serve is not taken in. Its session gets one `error` activity, such as "Not taken in: ENG-12 works in acme/legacy, which this deployment does not serve."
 - An Issue with no repository at all is not taken in. Its session gets one `error` activity, such as "Not taken in: team ENG names no repository for project Design."
+- An Issue with a label of the group `Repo` that names another repository is not taken in. Its session gets one `error` activity that names both, and the Issue's status stays as it is. Names are compared without the owner, ignoring case. The label never chooses the repository. Correct the label or the project, then delegate the Issue again.
 - A prompt routed either way gets the same kind of `error` activity, once per prompt.
 - A prompt on an Issue with an open ticket follows that ticket's repository, even after the Issue moved to another project or team.
 
@@ -246,7 +247,7 @@ A chain stops when:
 - the epic was delegated to the app and no longer is, while sub-issues are still open;
 - the epic was completed or canceled while sub-issues are still open, or has no sub-issues left;
 - the epic has more than 30 sub-issues, or a sub-issue more than 20 relations;
-- a sub-issue works in no repository the deployment serves, or the admission table filters it;
+- a sub-issue works in no repository the deployment serves, its `Repo` label names another repository, or the admission table filters it;
 - a person sends a stop in the epic's session.
 
 Started sub-issues then get a stop Trigger, and the epic's session gets the reason. A new run skips completed sub-issues and keeps the ones still running.
@@ -273,6 +274,7 @@ The Source reports one health entry, `linear`. Its detail lists the round's coun
 | `teams unverified: Linear's team list was not readable` | The team list could not be read. Intake goes on. |
 | `left out …` | These Issues' repository is not one the GitHub Source serves. |
 | `no repository for …` | Map the Issue's project, or give the team a `repository`. |
+| `Repo label names another repository on …` | Correct these Issues' `Repo` label or project, then delegate them again. |
 | `parent and sub-issues unreadable: n` | Context reads failed. The sessions are held; see below. A chain sub-issue whose context read failed is taken in without context. |
 | `sub-issue chains not advanced: n` | A chain or re-delegation read failed. It retries next round. |
 | `pull request links or Issue completions failing: n` | A follow-up failed. It retries each round for up to 24 hours after its first failure, then gives up with a log line. |

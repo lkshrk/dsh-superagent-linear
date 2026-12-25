@@ -1,6 +1,6 @@
 /** Chains: a person's session on an Issue with open sub-issues works through them, each in a session of its own, in the order their `blocks` relations allow. */
 import { LinearError, stableUuid, type ActivityContent, type Chain, type Issue, type IssueContext, type IssueStatus, type LinearClient, type Prompt, type Session, type SubIssues } from './linear-api.ts'
-import { CLOSE_HORIZON_MS, KEYS, SOURCE, channel, issueText, meta, placed, routeOf, threadOf, withContext, withMode, withParentDocuments, type LinearConfig, type Round } from './linear.ts'
+import { CLOSE_HORIZON_MS, KEYS, SOURCE, channel, issueText, meta, mislabelledText, note, placed, routeOf, threadOf, withContext, withMode, withParentDocuments, type LinearConfig, type Round } from './linear.ts'
 import type { SourceContext, Ticket, Trigger } from './types.ts'
 
 export const CHAIN_KEYS = {
@@ -334,7 +334,9 @@ async function launch(env: Env, epic: string, record: ChainRecord, child: string
   const issue = await client.issue(child, signal)
   const where = routeOf(ctx, config, chainTrigger(issue, '', issue.url, epic, record, started.at))
   if (where.kind !== 'served') {
-    await stopChain(ctx, client, epic, record, `${issue.identifier} works in no repository this deployment serves`, undefined, signal)
+    await stopChain(ctx, client, epic, record, where.kind === 'mislabelled'
+      ? `the Repo label of ${issue.identifier} names ${where.label}, but its project or team works in ${where.repository}`
+      : `${issue.identifier} works in no repository this deployment serves`, undefined, signal)
     return 'stopped'
   }
   if (!started.session) {
@@ -446,15 +448,15 @@ export async function followDelegations(ctx: SourceContext, client: LinearClient
     if (signal.aborted) throw new Error('The Linear Source stopped during the delegations')
     const record = chainOf(ctx, issue)
     if (record?.status === 'running') continue
-    try { await redelegated(ctx, client, issue, viewer, since, config.chainParallel, !open.has(issue) && (!!record || !!watches(ctx)[issue]), signal) }
+    try { await redelegated({ ctx, client, config, viewer, round, signal }, issue, since, !open.has(issue) && (!!record || !!watches(ctx)[issue])) }
     catch (error) { if (signal.aborted) throw error; round.chainFailed++; failed = true }
   }
   if (!failed) ctx.state.set(CHAIN_KEYS.delegated, now)
   // A session read that left something out may still hold the session Linear opened for a delegation.
   if (sessionsTaken) await startRedelegations({ ctx, client, config, viewer, round, signal }, open)
 }
-async function redelegated(ctx: SourceContext, client: LinearClient, issue: string, viewer: string, since: string, parallel: number, known: boolean,
-  signal: AbortSignal): Promise<void> {
+async function redelegated(env: Env, issue: string, since: string, known: boolean): Promise<void> {
+  const { ctx, client, config, viewer, round, signal } = env
   // An Issue the Source never knew, or one with an open ticket, can only start a run without open sub-issues, so its history is read only then.
   let context = known ? undefined : await client.issueContext(issue, signal)
   if (context && someOpen(context.children)) return
@@ -482,7 +484,14 @@ async function redelegated(ctx: SourceContext, client: LinearClient, issue: stri
     ctx.state.set(CHAIN_KEYS.run(change.id), issue)
     return
   }
-  await startRun(ctx, client, { run: change.id, session, issue: details, delegator: change.person, delegation: true }, context, viewer, parallel, signal)
+  const where = routeOf(ctx, config, redelegationTrigger(details, '', details.url, change.id, change.person.id, change.at))
+  if (where.kind === 'mislabelled') {
+    note(round.mislabelled, details.identifier)
+    if (!fresh(ctx, issue, change)) await tell(client, session, `mislabelled:${change.id}`, { type: 'error', body: mislabelledText(details.identifier, where) }, signal)
+    ctx.state.set(CHAIN_KEYS.run(change.id), issue)
+    return
+  }
+  await startRun(ctx, client, { run: change.id, session, issue: details, delegator: change.person, delegation: true }, context, viewer, config.chainParallel, signal)
 }
 
 /** A delegation of an Issue without open sub-issues waiting to start a run, with the session made for it once there is one. */
@@ -498,7 +507,7 @@ function settle(ctx: SourceContext, issue: string, change: string): void {
   ctx.state.set(CHAIN_KEYS.redelegations, Object.keys(rest).length ? rest : undefined)
 }
 /** Whether Linear opened a session for the delegation itself; both times are Linear's, so the local clock cannot skew it. */
-function fresh(ctx: SourceContext, issue: string, entry: Redelegation): boolean {
+function fresh(ctx: SourceContext, issue: string, entry: { at: string }): boolean {
   const at = watches(ctx)[issue]?.sessionAt
   return !!at && Date.parse(at) >= Date.parse(entry.at) - DELEGATION_OVERLAP_MS
 }
@@ -551,7 +560,10 @@ async function startRedelegation(env: Env, issue: string, entry: Redelegation, o
   }
   const where = routeOf(ctx, config, redelegationTrigger(details, '', details.url, entry.change, entry.person.id, entry.at))
   if (where.kind !== 'served' || (!entry.session && (details.delegate?.id !== viewer || !mayControl(ctx, entry.person.id)))) {
-    if (entry.session) await tell(client, entry.session, `delegation-unserved:${entry.change}`,
+    if (where.kind === 'mislabelled') note(env.round.mislabelled, details.identifier)
+    if (where.kind === 'mislabelled') await tell(client, entry.session ?? watches(ctx)[issue]?.session ?? '', `mislabelled:${entry.change}`,
+      { type: 'error', body: mislabelledText(details.identifier, where) }, signal)
+    else if (entry.session) await tell(client, entry.session, `delegation-unserved:${entry.change}`,
       { type: 'error', body: `Not started: ${details.identifier} is no longer in a repository this deployment serves.` }, signal)
     return settle(ctx, issue, entry.change)
   }
