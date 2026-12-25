@@ -551,6 +551,29 @@ describe('polling', () => {
       expect([...elsewhere.state.keys()].filter(key => key.startsWith('linear-chain-held:'))).toEqual([])
     })
 
+    it('refuses a session it answered but still held when its label changes, and does not start it once the label is right', async () => {
+      const held = session('s1', '2026-11-12T10:01:00.000Z'), items = [held], errors: string[] = []
+      let down = true
+      const stub = linear({ agentSessions: () => ({ agentSessions: page(items) }), agentActivities: () => ({ agentActivities: page([]) }),
+        agentActivityCreate: variables => {
+          const { content } = variables.input as { content: { type: string; body: string } }
+          if (content.type === 'error') errors.push(content.body)
+          return { agentActivityCreate: { success: true } }
+        },
+        IssueContext: () => { if (down) throw new Error('Internal error'); return { issue: { parent: null, children: { nodes: [], pageInfo: { hasNextPage: false } } } } } })
+      const h = context()
+      h.state.set(KEYS.sessions, T0); h.state.set(KEYS.prompts, T0)
+      const poll = () => pollLinear(h.ctx, stub.client, config({ teams: [{ key: 'WEB', repository: 'acme/widgets' }] }), signal())
+      await expect(poll()).rejects.toThrow('not taken in')
+      items[0] = { ...held, issue: { ...held.issue!, labels: { nodes: [labelNode('Repo/other')] } } }
+      down = false
+      for (let turn = 0; turn < 2; turn++) expect((await poll()).mislabelled).toEqual(['WEB-1'])
+      expect(errors).toEqual([expect.stringContaining('Not taken in: the Repo label of WEB-1')])
+      items[0] = held
+      await poll()
+      expect(h.received).toEqual([])
+    })
+
     it('does not call an Issue mislabelled whose session it took in before the label changed', async () => {
       const taken = session('s1', '2026-11-12T10:01:00.000Z'), items = [taken]
       const stub = linear({ agentSessions: () => ({ agentSessions: page(items) }), agentActivities: () => ({ agentActivities: page([]) }),

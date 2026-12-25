@@ -490,7 +490,8 @@ export const note = (list: string[], item: string) => { if (!list.includes(item)
 /** Says once, in the session, why a session or prompt was not taken in; `key` is the session or prompt it answers. */
 async function refuse(ctx: SourceContext, client: LinearClient, key: string, session: string, trigger: Trigger, route: Extract<Route, { kind: 'unmapped' | 'misrouted' | 'mislabelled' }>,
   signal: AbortSignal): Promise<void> {
-  if (ctx.state.get(KEYS.seen(key))) return
+  // "Received." sets `seen` as well, so only `run` tells that a mislabelled session was refused.
+  if (ctx.state.get(route.kind === 'mislabelled' ? CHAIN_KEYS.run(key) : KEYS.seen(key))) return
   const body = route.kind === 'unmapped' ? unmappedText(trigger)
     : route.kind === 'mislabelled' ? mislabelledText(String(trigger.meta.identifier), route)
     : `Not taken in: ${String(trigger.meta.identifier)} works in ${route.repository}, which this deployment does not serve.`
