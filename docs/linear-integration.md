@@ -80,8 +80,10 @@ Each activity id is a deterministic UUID in v4 layout, derived from a seed such 
 | A refused page cursor (invalid input) on a backlog read | The backlog is dropped and the read starts again from the newest page. |
 | Any other error on intake, an activity post or `receive` | The round fails and retries on the next one. A stored backlog stays. |
 | An Issue context error on a new session or `start` prompt | The session or prompt is held for up to 10 minutes, failing the round, then answered with an error activity and dropped. |
+| An error reading all labels of an Issue that came with 20 | As above, unless the session was already taken in or answered. |
 | An Issue context error on a chain sub-issue | The sub-issue is taken in without context. |
 | A pull request link, Issue completion or progress message error | Retried each round for up to 24 hours after the first failure, counted in health as "pull request links, Issue completions or progress messages failing". Then given up with a log line. |
+| Any other error while showing progress | Counted in health as "progress not shown in sessions". It comes last in the round, so stops and chains are handled first. |
 | Any error on the team list, an `issues` chunk, or an undelegation history read | Swallowed. The round goes on: teams are reported unverified, the chunk waits for the next check, or the stop is unattributed. |
 | Any error while advancing a chain or checking re-delegation | Counted in health as "sub-issue chains not advanced". The round goes on. |
 
@@ -107,7 +109,7 @@ The mapping from activity to state follows Linear's description of the activity 
 | The ticket waits for a free worker slot | "Queued, position 2.", an ephemeral `thought`. A later change of the position is not sent. | `tickets.changed`, `tickets.queue` |
 | Its worker started | "Started.", a `thought` | `tickets.changed` |
 | Its worker goes on after a question, a blocked, failed or ready report, or the queue | "Working again.", a `thought` | `tickets.changed` |
-| Its worker went on with a question's default and ended its turn unanswered | An `elicitation` that repeats the question and names the default | `tickets.changed`, `attention.default` on the ticket |
+| Its worker went on with a question's default and ended its turn unanswered | An `elicitation` that repeats the question and names the default, in the session of the message that raised it, else where the ticket started | `tickets.changed`, `attention.default` on the ticket |
 | Its worker is blocked or failed, without a question | An `error` that asks the person to write in the session | `tickets.changed` |
 | It opened a pull request | "Opened Pull request #12." with a link | `tickets.changed` |
 | Every check on that pull request's head commit finished | "CI on Pull request #12 at 1a2b3c4 passed.", or how many checks failed; once per commit | `tickets.changed`, `meta.checks` on the pull request's Thread |
@@ -164,17 +166,17 @@ Only `meta.issueUrl` and `DSH_SUPERAGENT_LINEAR_ISSUE_URL` are always the Issue'
 
 ### Linked documents
 
-`meta.documents` lists the Linear documents the Issue's description links, for dsh-superagent to admit `get_document` on them. `linkedDocuments` reads them from the description text the Issue queries already return, so it costs no request.
+`meta.documents` lists the Linear documents the Issue's description links, for dsh-superagent to let a worker read them. `linkedDocuments` reads them from the description text the Issue queries already return, so it costs no request.
 
 - A link counts when its scheme is `https`, its host is exactly `linear.app` and its path is `/<workspace>/document/<slug>`, where the slug ends with 12 hex characters, alone or after a `-`. Linear writes a link as a bare URL, as `[text](url)` or as `[text](<url>)`; all three are read. A query or fragment after the slug is ignored.
-- The id is those 12 hex characters in lower case. Linear's `get_document` resolves a document by them, whatever title precedes them.
+- The id is those 12 hex characters in lower case. Linear's `RetrieveEntities` and the older `get_document` resolve a document by them, whatever title precedes them.
 - A link to an issue, project or any other Linear page, a document link on another host, a longer path such as `/edit` and a slug that is a UUID give no id.
 - Each id is listed once, in the order of the description, and at most 20.
 - A link longer than 2,048 characters is skipped, and trailing punctuation is cut in one pass, so a long description costs time in proportion to its length.
 - The description counts only when a person created the Issue: its `creator` is a user whose `app` is `false`. The gateway lets the app change the description of Issues it created and of no other, and dsh-superagent lets a worker create sub-issues but update none, so the creator tells whether the app could have written the text. An Issue with no creator, or one an app or integration created, is treated as not a person's.
 - For an Issue no person created, `withParentDocuments` keeps the ids its description links that its parent's description links too, when the `IssueContext` read succeeded and a person created the parent. This covers a chain's sub-issue, a delegated session and a re-delegation. Otherwise it lists none.
 - What remains: a person, or a service acting with a person's token, who edits a person-created Issue's description grants its links, as does whoever may edit a person-created parent. That is the intended grant. A sub-issue the app created can never name a document its person-created parent does not link.
-- Session comments and prompts are not read: a person who may comment is not always one who may edit the Issue, and the description is what `get_issue` shows the worker as the Issue's own text.
+- Session comments and prompts are not read: a person who may comment is not always one who may edit the Issue, and the description is what `RetrieveEntities` shows the worker as the Issue's own text.
 
 ## Delegation
 

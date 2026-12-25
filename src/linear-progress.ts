@@ -29,6 +29,12 @@ function changeText(progress: Progress, shown: Shown, position: number, attentio
   return { type: 'error', body: `The worker ${state} and waits for a person. Write in this session to let it go on.` }
 }
 
+/** The Linear session of the message that raised the ticket's question, when it came from one. */
+function askedIn(ctx: SourceContext, ticket: Ticket): string | undefined {
+  const channel = ticket.attention?.triggerId ? ctx.triggers.get(ticket.attention.triggerId)?.channel : undefined
+  return channel?.source === SOURCE ? channel.address.session : undefined
+}
+
 const isChecks = (value: unknown): value is Checks => {
   const checks = value as Partial<Checks> | null | undefined
   return typeof checks?.head === 'string' && [checks.total, checks.failed, checks.running].every(Number.isInteger)
@@ -81,15 +87,15 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
     const origin = ticket && originOf(ticket)
     if (!ticket || ticket.ended || !origin) { delete all[id]; save(); continue }
     const session = String(origin.meta.session)
-    const post = async (seed: string, content: ActivityContent, ephemeral = false): Promise<boolean> =>
-      await attempt(ctx, round, id, `progress:${seed}`, `showing progress in session ${session}`,
-        () => client.activity(session, stableUuid(`progress:${id}:${seed}`), content, ephemeral, signal))
+    const post = async (seed: string, content: ActivityContent, ephemeral = false, target = session): Promise<boolean> =>
+      await attempt(ctx, round, id, `progress:${seed}`, `showing progress in session ${target}`,
+        () => client.activity(target, stableUuid(`progress:${id}:${seed}`), content, ephemeral, signal))
 
     const position = queue.indexOf(id) + 1
     const shown = shownFor(progress.stage, position)
     if (shown && shown !== progress.shown) {
       const content = changeText(progress, shown, position, ticket.attention)
-      if (content && !await post(`${progress.since}:${progress.step}:${shown}`, content, shown === 'queued')) continue
+      if (content && !await post(`${progress.since}:${progress.step}:${shown}`, content, shown === 'queued', shown === 'asking' ? askedIn(ctx, ticket) : undefined)) continue
       progress.shown = shown
       progress.step++
       if (shown !== 'queued') progress.started = true

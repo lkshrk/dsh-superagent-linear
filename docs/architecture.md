@@ -115,7 +115,7 @@ sequenceDiagram
 For each session after the cursor, the round:
 
 1. Skips sessions the chain opened itself, and sessions the app created.
-2. Routes the Issue to a repository (see [Routing](#routing)). A misrouted, unmapped or mislabelled Issue gets one `error` activity and is left out. The polls read 20 labels per Issue to stay within Linear's hourly complexity limit; an Issue that comes with 20 has all its labels read before it is routed, and is held for the next round when that fails.
+2. Routes the Issue to a repository (see [Routing](#routing)). A misrouted, unmapped or mislabelled Issue gets one `error` activity and is left out. The polls read 20 labels per Issue to stay within Linear's hourly complexity limit; an Issue that comes with 20 has all its labels read before it is routed, and is held for up to 10 minutes when that fails, then answered with an error.
 3. Posts the ephemeral "Received." thought once per session.
 4. Reads the Issue context (parent and up to 30 sub-issues) once per new Trigger.
 5. For an Issue with open sub-issues or an active chain: a person's delegation, without a comment from a person, starts a chain when `admits` lets that person; otherwise it gets the refusal. A person's mention gets the chain status. Nothing else follows.
@@ -203,7 +203,7 @@ All keys live in the Source context's state store.
 | `linear-chain:<epic>`, `linear-chains` | Chain records and the active list. |
 | `linear-chain-sessions` | Sessions the chain opened, kept 14 days. |
 | `linear-chain-run:<id>` | A session, prompt or history entry was handled by the chain logic. |
-| `linear-chain-held:<id>` | When a session or prompt with unreadable sub-issues was first held. |
+| `linear-chain-held:<id>` | When a session or prompt with unreadable sub-issues, or with `labels:<id>` unreadable labels, was first held. |
 | `linear-watched` | Issues the Source saw a session or ticket on, with Linear's creation time of the newest session read, kept 14 days. |
 | `linear-delegated-checked` | The last re-delegation check. |
 | `linear-redelegations` | Re-delegations of Issues without open sub-issues waiting to start, with the session opened for each. |

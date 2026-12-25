@@ -24,7 +24,7 @@ export type ScopeResult = { listened: true; observed: boolean; row?: string } | 
 export type Health = { state: 'starting' | 'ready' | 'paused' | 'error'; detail: string; at?: string }
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
 export interface Ticket { id: string; follows?: Follow[]; origin: { triggerId: string; triggerIds: string[] }; execution?: { repository?: string }
-  ended?: { at: string }; issueClosed?: string; attention?: { question: string; default?: string } }
+  ended?: { at: string }; issueClosed?: string; attention?: { question: string; default?: string; triggerId?: string } }
 export interface Thread { meta: Record<string, unknown> }
 export type TicketStage = { stage: 'person'; action: string } | { stage: 'working'; action?: string } | { stage: 'idle' } | { stage: 'ended' }
 export interface TicketCursor { at: string; id: string }

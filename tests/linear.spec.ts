@@ -515,12 +515,55 @@ describe('polling', () => {
       reads.length = 0
       const round = await pollLinear(h.ctx, stub.client, config({ teams }), signal())
       expect(round.mislabelled).toEqual(['WEB-1'])
+      expect([...h.state.keys()].filter(key => key.startsWith('linear-chain-held:'))).toEqual([])
       expect(h.received.filter(trigger => trigger.meta.issue === 'issue-1')).toEqual([])
       expect(reads).toEqual([{ id: 'issue-1' }, { id: 'issue-1', after: '50' }, { id: 'issue-1' }, { id: 'issue-1', after: '50' }])
       const polls = stub.calls.flatMap(call => call.query && /agent(Sessions|Activities)\(first/.test(call.query) ? [call.query] : [])
       expect(stub.calls.find(call => call.query?.includes('IssueLabels'))!.query).toContain('nodes { name parent { name } } pageInfo { hasNextPage endCursor }')
       expect(polls).toHaveLength(4)
       for (const query of polls) expect(query).toContain('labels(first: 20) { nodes { name parent { name } } }')
+    })
+
+    it('gives up labels that stay unreadable for 10 minutes with one message, and moves the cursors on', async () => {
+      const many = { ...issue(TEAM, 1), delegate: { id: VIEWER }, labels: { nodes: Array.from({ length: 20 }, (_, n) => labelNode(`l${n}`)) } }
+      const stub = linear({ agentSessions: () => ({ agentSessions: page([session('s1', '2026-11-12T10:01:00.000Z', { issue: many })]) }),
+        agentActivities: () => ({ agentActivities: page([prompt('a1', '2026-11-12T10:04:00.000Z', { agentSession: { id: 's1', issue: many } })]) }),
+        agentActivityCreate: () => ({ agentActivityCreate: { success: true } }), IssueLabels: () => { throw new Error('Internal error') } })
+      const h = context()
+      h.state.set(KEYS.sessions, T0); h.state.set(KEYS.prompts, T0)
+      const poll = () => pollLinear(h.ctx, stub.client, config({ teams: [{ key: 'WEB', repository: 'acme/widgets' }] }), signal())
+      const errors = () => stub.calls.filter(call => call.query?.includes('agentActivityCreate'))
+        .map(call => (call.variables!.input as { content: { type: string; body: string } }).content).filter(content => content.type === 'error')
+      await expect(poll()).rejects.toThrow('not taken in')
+      expect(errors()).toEqual([])
+      for (const id of ['s1', 'a1']) h.state.set(CHAIN_KEYS.held(`labels:${id}`), new Date(Date.now() - HOLD_MS - 1000).toISOString())
+      await poll()
+      const text = { type: 'error', body: 'Could not read the labels of WEB-1; write exactly "start" in this session to retry.' }
+      expect(errors()).toEqual([text, text])
+      expect(h.state.get(CHAIN_KEYS.watched)).toMatchObject({ 'issue-1': { session: 's1' } })
+      expect([h.state.get(KEYS.sessions), h.state.get(KEYS.prompts)]).not.toContain(T0)
+      await poll()
+      expect(errors()).toHaveLength(2)
+      expect(h.received).toEqual([])
+      const elsewhere = context()
+      elsewhere.state.set(KEYS.sessions, T0); elsewhere.state.set(KEYS.prompts, T0)
+      await pollLinear(elsewhere.ctx, stub.client, config({ teams: [{ key: 'ELSE', repository: 'acme/widgets' }] }), signal())
+      expect([...elsewhere.state.keys()].filter(key => key.startsWith('linear-chain-held:'))).toEqual([])
+    })
+
+    it('does not call an Issue mislabelled whose session it took in before the label changed', async () => {
+      const taken = session('s1', '2026-11-12T10:01:00.000Z'), items = [taken]
+      const stub = linear({ agentSessions: () => ({ agentSessions: page(items) }), agentActivities: () => ({ agentActivities: page([]) }),
+        agentActivityCreate: () => ({ agentActivityCreate: { success: true } }) })
+      const h = context()
+      h.state.set(KEYS.sessions, T0); h.state.set(KEYS.prompts, T0)
+      const poll = () => pollLinear(h.ctx, stub.client, config({ teams: [{ key: 'WEB', repository: 'acme/widgets' }] }), signal())
+      await poll()
+      expect(h.received).toHaveLength(1)
+      items[0] = { ...taken, issue: { ...taken.issue!, labels: { nodes: [labelNode('Repo/other')] } } }
+      expect((await poll()).mislabelled).toEqual([])
+      items[0] = { ...taken, issue: { ...taken.issue!, labels: { nodes: Array.from({ length: 20 }, (_, n) => labelNode(`l${n}`)) } } }
+      await expect(poll()).resolves.toBeDefined()
     })
 
     it('names a project whose repository is not listed in health, and leaves its Issues out', async () => {
@@ -1749,13 +1792,41 @@ describe('chain', () => {
     }
   })
 
+  it('says nothing more to a stop it followed when the epic\'s Repo label names another repository', async () => {
+    const w = world()
+    w.epic(); w.kid(2)
+    w.delegate('es1')
+    await w.round()
+    const moved = { ...chainSession('x', w.epics.get('epic-1')!, T0).issue!, labels: { nodes: [labelNode('Repo/other')] } }
+    w.prompt('p1', 'epic-1', { signal: 'stop', content: { body: '' }, agentSession: { id: 'es1', issue: moved } })
+    await w.round()
+    const before = w.activities.length
+    const round = await w.round()
+    expect(w.activities.slice(before)).toEqual([])
+    expect(round.mislabelled).toEqual([])
+  })
+
+  it('does not pass a prompt refused for its team on to the ticket the Issue gets later', async () => {
+    const w = world()
+    w.epic()
+    const elsewhere = { ...chainSession('x', w.epics.get('epic-1')!, T0).issue!, project: { id: 'p-x', name: 'Elsewhere' } }
+    w.prompt('p1', 'epic-1', { content: { body: 'go on' }, agentSession: { id: 'es1', issue: elsewhere } })
+    const teams = config({ teams: [{ key: 'WEB', projects: [{ id: 'p-a', repository: 'acme/widgets' }] }] })
+    expect((await pollLinear(w.ctx, w.stub.client, teams, signal())).unmapped).toEqual(['WEB-10'])
+    const origin = sessionTrigger(chainSession('es2', w.epics.get('epic-1')!, T0), VIEWER)!
+    await w.ctx.receive(origin)
+    w.tickets.push({ id: 't-own', origin: { triggerId: origin.id, triggerIds: [origin.id] } })
+    await w.round()
+    expect(w.received.map(trigger => trigger.id)).toEqual([origin.id])
+  })
+
   it('does not pass a refused prompt, nor a refused stop, on to the ticket the Issue gets later', async () => {
     for (const signal of [undefined, 'stop']) {
       const w = world()
       w.epic().labels = ['Repo/other']
       const wrong = { ...chainSession('x', w.epics.get('epic-1')!, T0).issue!, labels: { nodes: [labelNode('Repo/other')] } }
       w.prompt('p1', 'epic-1', { ...signal ? { signal } : {}, content: { body: 'go on' }, agentSession: { id: 'es1', issue: wrong } })
-      expect((await w.round()).mislabelled).toEqual(['WEB-10'])
+      for (let turn = 0; turn < 2; turn++) expect((await w.round()).mislabelled).toEqual(['WEB-10'])
       const origin = sessionTrigger(chainSession('es2', w.epics.get('epic-1')!, T0), VIEWER)!
       await w.ctx.receive(origin)
       w.tickets.push({ id: 't-own', origin: { triggerId: origin.id, triggerIds: [origin.id] } })
@@ -2647,6 +2718,14 @@ describe('chain', () => {
       expect(w.historyReads).toEqual(['epic-1'])
     })
 
+    it('reads the delegation of an Issue it never knew when all its sub-issues are closed', async () => {
+      const w = world()
+      w.epic('epic-2', 'WEB-20'); w.kid(5, { epic: 'epic-2', state: 'completed' })
+      w.redelegate('h2', undefined, 'epic-2')
+      await w.round()
+      expect(w.historyReads).toEqual(['epic-2'])
+    })
+
     it('starts nothing from later changes of an Issue an app delegated to itself', async () => {
       const w = world()
       w.epic().delegate = null; w.kid(2)
@@ -3111,16 +3190,23 @@ describe('progress', () => {
   const URL = 'https://github.com/acme/widgets/pull/41'
   function progressing(options: { before?: Ticket[]; threads?: Record<string, Record<string, unknown>> } = {}) {
     const said: { session: string; type: string; body: string; ephemeral?: boolean }[] = []
-    const failures = { count: 0 }
+    const failures = { count: 0, afterStore: 0, lookup: 0 }
+    const ids = new Set<string>()
     const stub = linear({
       agentSessions: () => ({ agentSessions: page([]) }), agentActivities: () => ({ agentActivities: page([]) }),
       agentActivityCreate: variables => {
         if (failures.count) { failures.count--; throw new Error('Internal error') }
-        const input = variables.input as { agentSessionId: string; ephemeral?: boolean; content: { type: string; body: string } }
+        const input = variables.input as { id: string; agentSessionId: string; ephemeral?: boolean; content: { type: string; body: string } }
+        if (ids.has(input.id)) throw new Error('Conflict: id already in use')
+        ids.add(input.id)
         said.push({ session: input.agentSessionId, ...input.content, ...input.ephemeral ? { ephemeral: true } : {} })
+        if (failures.afterStore) { failures.afterStore--; throw new Error('Timeout') }
         return { agentActivityCreate: { success: true } }
       },
-      'agentActivity(id': () => ({ agentActivity: null }), agentSessionUpdate: () => ({ agentSessionUpdate: { success: true } }),
+      'agentActivity(id': variables => {
+        if (failures.lookup) { failures.lookup--; throw new Error('Timeout') }
+        return { agentActivity: ids.has(String(variables.id)) ? { id: variables.id } : null }
+      }, agentSessionUpdate: () => ({ agentSessionUpdate: { success: true } }),
     })
     const origin = sessionTrigger(session('s1', T0), VIEWER)!
     const tickets = options.before ?? []
@@ -3235,6 +3321,79 @@ describe('progress', () => {
     before.follows = [{ thread: 'github:7', own: true }]
     expect((await w.round()).said).toEqual([])
     expect((await w.round(before, WORKING)).said).toHaveLength(1)
+  })
+
+  it('says that the worker is stuck after a message Linear stored without confirming it', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    Object.assign(w.failures, { afterStore: 1, lookup: 1 })
+    expect((await w.round(ticket, WORKING)).round.followFailed).toBe(1)
+    expect((await w.round(ticket, person('blocked'))).said).toEqual([['error', expect.stringContaining('is blocked')]])
+  })
+
+  it('says the same again for a later change and for a ticket that went on after it ended', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    for (let turn = 0; turn < 2; turn++) {
+      expect((await w.round(ticket, person('blocked'))).said).toHaveLength(1)
+      expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.']])
+    }
+    await w.round(ticket, { stage: 'ended' })
+    await new Promise(resolve => { setTimeout(resolve, 2) })
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Started.']])
+  })
+
+  it('holds news behind a stuck worker, and says nothing about a closed pull request', async () => {
+    const w = progressing({ threads: { 'github:41': { url: URL }, 'github:42': { url: URL } } })
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    ticket.follows = [{ thread: 'github:42', own: true, closed: { at: T0, outcome: 'merged' } }]
+    expect((await w.round()).said).toEqual([])
+    ticket.follows!.push({ thread: 'github:41', own: true })
+    expect((await w.round(ticket, person('blocked'))).said).toEqual([['error', expect.stringContaining('is blocked')]])
+    expect((await w.round()).said).toEqual([])
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.'], ['thought', `Opened [Pull request #41](${URL}).`]])
+  })
+
+  it('does not ask a question without a default again', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    ticket.attention = { question: 'Blue or green?' }
+    expect((await w.round(ticket, person('answer'))).said).toEqual([])
+  })
+
+  it('asks again in the session of the message that raised the question, or where the ticket started when that is not in Linear', async () => {
+    for (const [source, asked] of [['linear', 's2'], ['github', 's1']] as const) {
+      const w = progressing()
+      await w.round()
+      const ticket = w.ticket()
+      await w.round(ticket, WORKING)
+      const start = w.ctx.triggers.get(ticket.origin.triggerId)!
+      await w.ctx.receive({ ...start, id: 'raised', channel: { source, thread: 'x', address: { session: 's2' } } })
+      ticket.attention = { question: 'Blue or green?', default: 'Blue', triggerId: 'raised' }
+      await w.round(ticket, person('answer'))
+      expect(w.said.at(-1)).toMatchObject({ type: 'elicitation', session: asked })
+    }
+  })
+
+  it('follows Issues and chains when the progress cannot be read, and says so in health', async () => {
+    const w = progressing()
+    await w.round()
+    w.ticket()
+    w.ctx.tickets.changed = () => { throw new Error('database is locked') }
+    const order: string[] = []
+    const { get } = w.ctx.state
+    w.ctx.state.get = key => { if (key === CHAIN_KEYS.chains || key === PROGRESS_KEYS.cursor) order.push(key); return get(key) }
+    const { round } = await w.round()
+    expect(round.progressFailed).toBe('Error: database is locked')
+    expect(order.at(-1)).toBe(PROGRESS_KEYS.cursor)
+    expect(order).toContain(CHAIN_KEYS.chains)
   })
 
   it('gives each message its own day of retries', async () => {

@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { LinearClient, LinearError, READ_PAGES, stableUuid, type ActivityContent, type IssueContext, type IssueStatus, type Prompt, type Read, type Session, type Undelegation } from './linear-api.ts'
 import type { OutboundMessage, SourceContext, SourceKind, Ticket, Trigger } from './types.ts'
 import { Waker } from './webhook.ts'
-import { CHAIN_KEYS, chainOf, advanceChains, epicMention, epicPrompt, followDelegations, holdUnreadable, isEpic, mayControl, ownSession, refuseDelegation, releaseHold, startChain, unreadableText, watch } from './linear-chain.ts'
+import { CHAIN_KEYS, chainOf, advanceChains, epicMention, epicPrompt, followDelegations, holdUnreadable, isEpic, labelled, mayControl, ownSession, refuseDelegation, releaseHold, startChain, unreadableText, watch } from './linear-chain.ts'
 import { showProgress } from './linear-progress.ts'
 
 export const SOURCE = 'linear'
@@ -311,7 +311,7 @@ export function linearKind(client: LinearClient): SourceKind<LinearConfig> {
   }
 }
 
-export interface Round { sessions: number; prompts: number; unreadable: number; skipped: string[]; unknown: string[]; misrouted: string[]; unmapped: string[]; mislabelled: string[]; unverified: boolean; contextFailed: number; chainFailed: number; followFailed: number; noPolicyAccessor: boolean }
+export interface Round { sessions: number; prompts: number; unreadable: number; skipped: string[]; unknown: string[]; misrouted: string[]; unmapped: string[]; mislabelled: string[]; unverified: boolean; contextFailed: number; chainFailed: number; followFailed: number; progressFailed?: string; noPolicyAccessor: boolean }
 
 /** A round that read everything but could not take every item in; it carries what it counted. */
 export class RoundFailed extends Error { constructor(message: string, readonly round: Round) { super(message) } }
@@ -345,6 +345,8 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
   const known = await client.teams(signal).catch((error: unknown) => { if (signal.aborted) throw error; return undefined })
   const unknown = known ? enabled.filter(team => !known.some(item => sameTeam(team, item.id, item.key))).map(teamName) : []
   const route = (trigger: Trigger) => routeOf(ctx, config, trigger)
+  // Labels decide nothing for an Issue of a team or project the Source does not work in.
+  const byLabel = (trigger: Trigger) => ['served', 'mislabelled'].includes(route(trigger).kind)
   // A prompt on an Issue with an open ticket follows that ticket, wherever the Issue has moved since.
   const openTicketOf = (issue: string) => {
     for (const ticket of ctx.tickets.open()) {
@@ -371,10 +373,17 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
   for (const session of sessions.items) {
     if (signal.aborted) throw new Error('The Linear Source stopped during the read')
     if (ownSession(ctx, session.id)) continue
-    if (!session.issue || !sessionTrigger(session, viewer)) continue
+    const seen = session.issue && sessionTrigger(session, viewer)
+    if (!session.issue || !seen) continue
+    const delegated = session.issue.delegate?.id === viewer && !personComment(session, viewer)
     try {
-      const found = sessionTrigger({ ...session, issue: await client.withAllLabels(session.issue, signal) }, viewer)!
+      // A session already taken in needs no labels, so unreadable ones do not hold it.
+      const taken = !!ctx.triggers.get(seen.id)
+      const issue = taken || !byLabel(seen) ? session.issue : await labelled(ctx, client, session.issue, session.id, session.id, delegated, signal)
+      if (!issue) { watch(ctx, session.issue.id, session.id, session.createdAt); continue }
+      const found = sessionTrigger({ ...session, issue }, viewer)!
       const where = route(found)
+      if (taken && where.kind === 'mislabelled') continue
       const trigger = placed(ctx, found, where.kind === 'served' ? where.repository : undefined)
       if (where.kind === 'unmapped' || where.kind === 'misrouted' || where.kind === 'mislabelled') {
         // Known from here on, so that delegating the Issue again is noticed once its label is right.
@@ -409,7 +418,6 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
       // Unknown sub-issues could make the Issue an epic, which never gets a worker of its own; it waits for a readable round.
       if (fresh && !context) {
         holdUnreadable(ctx, session.id)
-        const delegated = session.issue?.delegate?.id === viewer && !personComment(session, viewer)
         await client.activity(session.id, stableUuid(`unreadable:${session.id}`), { type: 'error', body: unreadableText(String(found.meta.identifier), delegated) }, false, signal)
           .catch((error: unknown) => { if (!(error instanceof LinearError && error.gone)) throw error })
         ctx.state.set(CHAIN_KEYS.run(session.id), String(trigger.meta.issue))
@@ -436,7 +444,8 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
     let found = promptTrigger(prompt, viewer, !open)
     if (!found) continue
     // The newest prompt is read again every round: one answered here must not reach a later ticket, one a ticket took in must not start a chain.
-    if (open ? ctx.state.get(CHAIN_KEYS.run(prompt.id)) || ctx.state.get(KEYS.seen(prompt.id)) : ctx.triggers.get(found.id)) continue
+    const answered = !!ctx.state.get(CHAIN_KEYS.run(prompt.id)), refused = !!ctx.state.get(KEYS.seen(prompt.id))
+    if (open ? answered || refused : ctx.triggers.get(found.id) || (answered && !refused)) continue
     try {
       let trigger: Trigger
       let served = false
@@ -446,7 +455,8 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
       } else {
         // A running chain can be stopped from its session wherever its epic belongs by now.
         if (chainOf(ctx, issueId!)?.status === 'running' && await epicPrompt(ctx, client, prompt, found, viewer, config.chainParallel, signal)) continue
-        const issue = await client.withAllLabels(prompt.agentSession.issue!, signal)
+        const issue = !byLabel(found) ? prompt.agentSession.issue! : await labelled(ctx, client, prompt.agentSession.issue!, prompt.id, prompt.agentSession.id, found.meta.delegate === viewer, signal)
+        if (!issue) continue
         found = promptTrigger({ ...prompt, agentSession: { ...prompt.agentSession, issue } }, viewer, true)!
         const where = route(found)
         if (where.kind === 'misrouted' || where.kind === 'unmapped' || where.kind === 'mislabelled') {
@@ -467,11 +477,11 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
   if (!failed) moveCursor(ctx, KEYS.prompts, KEYS.promptsBacklog, promptsSince, prompts, promptsBacklog)
 
   await followTickets(ctx, client, config, round, signal)
-  await showProgress(ctx, client, round, signal)
   await followIssues(ctx, client, config, viewer, round, signal, !sessionsFailed && !ctx.state.get(KEYS.sessionsBacklog))
   await advanceChains(ctx, client, config, viewer, round, signal)
   const complete = !sessions.unreadable && !prompts.unreadable && !ctx.state.get(KEYS.sessionsBacklog) && !ctx.state.get(KEYS.promptsBacklog)
   prune(ctx, complete ? new Set([...sessions.items, ...prompts.items].map(item => item.id)) : undefined)
+  await showProgress(ctx, client, round, signal).catch((error: unknown) => { if (signal.aborted) throw error; round.progressFailed = String(error) })
   if (failed || sessionsFailed) throw new RoundFailed('A Linear session or prompt was not taken in; the next round reads it again', round)
   return round
 }
@@ -710,8 +720,9 @@ export async function watchLinear(ctx: SourceContext, client: LinearClient, sign
         const chainFailed = round.chainFailed ? `; sub-issue chains not advanced: ${round.chainFailed}` : ''
         const policy = round.noPolicyAccessor ? '; nobody can start or stop a sub-issue chain: this dsh-superagent version cannot check the Linear policy' : ''
         const followFailed = round.followFailed ? `; pull request links, Issue completions or progress messages failing: ${round.followFailed}` : ''
+        const progressFailed = round.progressFailed ? `; progress not shown in sessions: ${round.progressFailed}` : ''
         report({ state: round.skipped.length || round.unknown.length ? 'error' : 'ready', at,
-          detail: `${round.sessions} sessions, ${round.prompts} prompts, ${round.unreadable} unreadable${contextFailed}${chainFailed}${followFailed}${policy}${skipped}${misrouted}${unmapped}${mislabelled}${unknown}` })
+          detail: `${round.sessions} sessions, ${round.prompts} prompts, ${round.unreadable} unreadable${contextFailed}${chainFailed}${followFailed}${progressFailed}${policy}${skipped}${misrouted}${unmapped}${mislabelled}${unknown}` })
       } catch (error) {
         failures++
         // A refused token or a rate limit needs no three rounds to show: no request can succeed until it passes.
