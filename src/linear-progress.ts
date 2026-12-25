@@ -6,6 +6,8 @@ import type { Checks, SourceContext, Ticket, TicketCursor, TicketStage, Trigger 
 export const PROGRESS_KEYS = { cursor: 'linear-stage-cursor', tickets: 'linear-progress' }
 const PAGE = 500
 const ANSWER_LIMIT = 200
+/** Someone who saw the question writes later than this; less can be a message from before it, by a clock that is ahead. */
+const ANSWER_AFTER_MS = 5000
 const SOURCE_NAMES: Record<string, string> = { github: 'GitHub', signal: 'Signal', feishu: 'Feishu' }
 const RETRY_MAX_MS = 5 * 60_000
 /** The first retry comes with the next round; from then on the wait doubles. */
@@ -51,18 +53,27 @@ function noteQuestion(ctx: SourceContext, ticket: Ticket, progress: Progress): b
   progress.question = { id: attention.id, at, ...session ? { session } : {} }
   return true
 }
+/** What a person wrote in a message, with the names of its attachments; a delegated Issue brings its description but no comment. */
+function wrote({ source, meta, text }: Trigger): string {
+  if (source === SOURCE) return typeof meta.comment === 'string' ? meta.comment : meta.kind === 'session' || meta.kind === 'chain' ? '' : text
+  if (source !== 'signal') return text
+  const said = text.split('\n\n> quoted: ')[0]!.replace(/^\[attachment signal:.*$/gm, '')
+  const attachments = Array.isArray(meta.attachments) ? meta.attachments as { filename?: string }[] : []
+  return [said, ...attachments.map(({ filename }) => `[attachment ${filename?.trim() || 'unnamed'}]`)].join(' ')
+}
 /** The first message a person sent the ticket after its question; a stop or a comment on a pull request it follows is none. */
-function answerTo(ctx: SourceContext, ticket: Ticket, asked: string): Trigger | undefined {
+function answerTo(ctx: SourceContext, ticket: Ticket, asked: string): { source: string; text: string } | undefined {
   const followed = (ticket.follows ?? []).map(follow => follow.thread)
   for (const input of ticket.inputs ?? []) {
     if (input.kind !== 'trigger' || !input.human || input.context || input.at <= asked) continue
     const trigger = ctx.triggers.get(input.triggerId ?? '')
-    if (trigger && trigger.meta.signal !== 'stop' && !trigger.threads.some(thread => followed.includes(`${thread.source}:${thread.id}`))) return trigger
+    if (!trigger || Date.parse(trigger.at) - Date.parse(asked) < ANSWER_AFTER_MS || trigger.meta.signal === 'stop') continue
+    const text = oneLine(wrote(trigger), ANSWER_LIMIT)
+    if (text && !trigger.threads.some(thread => followed.includes(`${thread.source}:${thread.id}`))) return { source: trigger.source, text }
   }
   return undefined
 }
-const answeredText = (answer: Trigger) =>
-  `The question was answered in ${SOURCE_NAMES[answer.source] ?? answer.source}: ${oneLine(answer.text.split('\n\n> quoted: ')[0]!, ANSWER_LIMIT)}`
+const answeredText = ({ source, text }: { source: string; text: string }) => `The question was answered in ${SOURCE_NAMES[source] ?? source}: ${text}`
 
 const isChecks = (value: unknown): value is Checks => {
   const checks = value as Partial<Checks> | null | undefined
@@ -148,7 +159,8 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
     const position = queue.indexOf(id) + 1
     const shown = shownFor(progress.stage, position)
     if (shown && shown !== progress.shown) {
-      const content = changeText(progress, shown, position, ticket.attention)
+      const answered = shown === 'asking' && progress.question?.settled && progress.question.id === ticket.attention?.id
+      const content = answered ? undefined : changeText(progress, shown, position, ticket.attention)
       if (content && !await post(`${progress.since}:${progress.step}:${shown}`, content, shown === 'queued', shown === 'asking' ? askedIn(ctx, ticket) : undefined)) continue
       progress.shown = shown
       progress.step++
