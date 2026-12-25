@@ -110,7 +110,7 @@ sequenceDiagram
 For each session after the cursor, the round:
 
 1. Skips sessions the chain opened itself, and sessions the app created.
-2. Routes the Issue to a repository (see [Routing](#routing)). A misrouted or unmapped Issue gets one `error` activity and is left out.
+2. Routes the Issue to a repository (see [Routing](#routing)). A misrouted, unmapped or mislabelled Issue gets one `error` activity and is left out.
 3. Posts the ephemeral "Received." thought once per session.
 4. Reads the Issue context (parent and up to 30 sub-issues) once per new Trigger.
 5. For an Issue with open sub-issues or an active chain: a person's delegation, without a comment from a person, starts a chain when `admits` lets that person; otherwise it gets the refusal. A person's mention gets the chain status. Nothing else follows.
@@ -119,25 +119,26 @@ For each session after the cursor, the round:
 
 ### Prompts
 
-For each prompt after the cursor, the round finds an open ticket on the same Issue. With one, the prompt follows that ticket's team and repository. Without one, it is routed like a session; a misrouted or unmapped prompt gets one `error` activity. A routed prompt on an epic goes to the chain logic first. An exact `start` from an admitted person may start a run, a stop from one ends it, and anything else gets the status or the refusal instead of a Trigger.
+For each prompt after the cursor, the round finds an open ticket on the same Issue. With one, the prompt follows that ticket's team and repository. Without one, it is routed like a session; a misrouted, unmapped or mislabelled prompt gets one `error` activity. A routed prompt on an epic goes to the chain logic first. An exact `start` from an admitted person may start a run, a stop from one ends it, and anything else gets the status or the refusal instead of a Trigger.
 
 A `receive` that answers `duplicate` is not counted in the round's sessions or prompts.
 
 ### Cursors
 
-A cursor holds back only when taking in an item threw: `receive` failed, an activity post failed, or a hold for unreadable sub-issues. Items that are skipped on purpose (own sessions, misrouted, unmapped or unlisted Issues) do not hold it.
+A cursor holds back only when taking in an item threw: `receive` failed, an activity post failed, or a hold for unreadable sub-issues. Items that are skipped on purpose (own sessions, misrouted, unmapped, mislabelled or unlisted Issues) do not hold it.
 
 Each query reads at most 10 pages of 25. When the read stops at that limit with older pages left, the round stores a backlog `{ after, newest }` instead of moving the cursor. The next round reads on from `after` with the same cursor. Once a read reaches the cursor, the backlog is cleared and the cursor moves past the newest item of all those reads. A backlog is dropped only when Linear refuses its page cursor as invalid input; the read then starts from the newest page again. Other errors, such as a token wait or a server error, leave it in place. The next cursor is five seconds before the newest item read, to catch writes Linear records late, and never moves back. Fixed Trigger ids make the overlap harmless. A round in which an item was not taken in throws after finishing the other steps, so the next round reads it again.
 
 ### Routing
 
-`routeOf` gives one of four results for a Trigger:
+`routeOf` gives one of five results for a Trigger:
 
 | Result | When | Effect |
 | --- | --- | --- |
 | `unlisted` | No enabled team matches. | Passed to `receive`. The scope filter in dsh-superagent drops it. |
 | `unmapped` | The team matches, but neither the project entry nor the team names a repository. | Not taken in. One `error` activity per session or prompt. |
 | `misrouted` | The named repository is not one the GitHub Source serves. | Not taken in. One `error` activity per session or prompt. Listed in health as "left out". |
+| `mislabelled` | A label of the group `Repo` names another repository than the served one. | Not taken in. One `error` activity per session or prompt. Correcting the label does not start it; a new delegation does. |
 | `served` | The repository is served. | Taken in. A non-primary repository goes into `meta.repository`. |
 
 ## Chains
@@ -183,7 +184,7 @@ All keys live in the Source context's state store.
 | Key | Holds |
 | --- | --- |
 | `linear-sessions-cursor`, `linear-prompts-cursor` | Intake cursors. |
-| `linear-seen:<session or prompt>` | The session was answered, or the misrouted or unmapped session or prompt was refused. |
+| `linear-seen:<session or prompt>` | The session was answered, or the misrouted, unmapped or mislabelled session or prompt was refused. |
 | `linear-sessions-backlog`, `linear-prompts-backlog` | Where a read cut at the page limit continues. |
 | `linear-follow-failed:<ticket>:<what>` | First failure time and count of a pull request link or Issue completion. |
 | `linear-pruned` | The last pruning. |

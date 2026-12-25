@@ -46,6 +46,10 @@ export function repositoryFor(team: TeamConfig, meta: Record<string, unknown>): 
   const project = meta.project ? projectOf(team, { id: meta.project, name: meta.projectName }) : undefined
   return project?.repository || team.repository || undefined
 }
+const bareName = (repository: string) => repository.slice(repository.lastIndexOf('/') + 1)
+/** The Issue's label of the group `Repo` that names another repository than `repository`, compared without the owner. */
+const otherRepo = (meta: Record<string, unknown>, repository: string): string | undefined =>
+  (Array.isArray(meta.repoLabels) ? meta.repoLabels.map(String) : []).find(label => !sameName(bareName(label), bareName(repository)))
 /** The enabled configured team a Trigger's Issue belongs to. */
 export function teamOf(config: LinearConfig, meta: Record<string, unknown>): TeamConfig | undefined {
   return config.teams.find(team => team.enabled && sameTeam(team, meta.team, meta.teamKey))
@@ -133,9 +137,10 @@ export function channel(issue: Issue, session: string, url: string) {
 const byPerson = (creator: { app?: boolean | null } | null | undefined) => creator?.app === false
 export function meta(issue: Issue, session: string, kind: string) {
   const documents = byPerson(issue.creator) ? linkedDocuments(issue.description) : []
+  const repoLabels = (issue.labels?.nodes ?? []).filter(label => label.parent?.name.toLowerCase() === 'repo').map(label => label.name)
   return { team: issue.team.id, teamKey: issue.team.key, issue: issue.id, identifier: issue.identifier, issueUrl: issue.url, session, kind,
     ...issue.project ? { project: issue.project.id, ...issue.project.name ? { projectName: issue.project.name } : {} } : {},
-    ...issue.delegate ? { delegate: issue.delegate.id } : {}, ...issue.labels?.nodes.length ? { labels: issue.labels.nodes.map(label => label.name) } : {}, ...documents.length ? { documents } : {} }
+    ...issue.delegate ? { delegate: issue.delegate.id } : {}, ...issue.labels?.nodes.length ? { labels: issue.labels.nodes.map(label => label.name) } : {}, ...repoLabels.length ? { repoLabels } : {}, ...documents.length ? { documents } : {} }
 }
 
 /** The session's thread comment when a person wrote it; Linear opens a delegated session's thread with a comment of its own. */
@@ -304,12 +309,13 @@ export function linearKind(client: LinearClient): SourceKind<LinearConfig> {
   }
 }
 
-export interface Round { sessions: number; prompts: number; unreadable: number; skipped: string[]; unknown: string[]; misrouted: string[]; unmapped: string[]; unverified: boolean; contextFailed: number; chainFailed: number; followFailed: number; noPolicyAccessor: boolean }
+export interface Round { sessions: number; prompts: number; unreadable: number; skipped: string[]; unknown: string[]; misrouted: string[]; unmapped: string[]; mislabelled: string[]; unverified: boolean; contextFailed: number; chainFailed: number; followFailed: number; noPolicyAccessor: boolean }
 
 /** A round that read everything but could not take every item in; it carries what it counted. */
 export class RoundFailed extends Error { constructor(message: string, readonly round: Round) { super(message) } }
-export type Route = { kind: 'unlisted' } | { kind: 'unmapped' } | { kind: 'misrouted'; repository: string } | { kind: 'served'; repository: string }
-// A listed team's Issue without a repository, or whose repository the GitHub Source does not serve, is left out; an unlisted team's goes to
+export type Route = { kind: 'unlisted' } | { kind: 'unmapped' } | { kind: 'misrouted'; repository: string }
+  | { kind: 'mislabelled'; repository: string; label: string } | { kind: 'served'; repository: string }
+// A listed team's Issue without a repository, whose repository the GitHub Source does not serve or whose label names another, is left out; an unlisted team's goes to
 // receive, whose scope filters it.
 export function routeOf(ctx: SourceContext, config: LinearConfig, trigger: Trigger): Route {
   const team = teamOf(config, trigger.meta)
@@ -317,7 +323,9 @@ export function routeOf(ctx: SourceContext, config: LinearConfig, trigger: Trigg
   const named = repositoryFor(team, trigger.meta)
   if (!named) return { kind: 'unmapped' }
   const repository = servedRepository(ctx.deployment, named)
-  return repository ? { kind: 'served', repository } : { kind: 'misrouted', repository: named }
+  if (!repository) return { kind: 'misrouted', repository: named }
+  const label = otherRepo(trigger.meta, repository)
+  return label === undefined ? { kind: 'served', repository } : { kind: 'mislabelled', repository, label }
 }
 export const placed = (ctx: SourceContext, trigger: Trigger, repository: string | undefined): Trigger =>
   repository && !sameName(repository, ctx.deployment.repository) ? { ...trigger, meta: { ...trigger.meta, repository } } : trigger
@@ -345,7 +353,7 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
   }
   const viewer = await client.viewer(signal)
   const now = new Date().toISOString()
-  const round: Round = { sessions: 0, prompts: 0, unreadable: 0, skipped, unknown, misrouted: [], unmapped: [], unverified: !known, contextFailed: 0, chainFailed: 0, followFailed: 0, noPolicyAccessor: !ctx.admits }
+  const round: Round = { sessions: 0, prompts: 0, unreadable: 0, skipped, unknown, misrouted: [], unmapped: [], mislabelled: [], unverified: !known, contextFailed: 0, chainFailed: 0, followFailed: 0, noPolicyAccessor: !ctx.admits }
   const sessionsSince = ctx.state.get<string>(KEYS.sessions)
   const promptsSince = ctx.state.get<string>(KEYS.prompts)
   // A first round starts from now: sessions from before the Source was switched on are not work for it.
@@ -366,7 +374,9 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
     const where = route(found)
     const trigger = placed(ctx, found, where.kind === 'served' ? where.repository : undefined)
     try {
-      if (where.kind === 'unmapped' || where.kind === 'misrouted') {
+      if (where.kind === 'unmapped' || where.kind === 'misrouted' || where.kind === 'mislabelled') {
+        // Known from here on, so that delegating the Issue again is noticed once its label is right.
+        if (where.kind === 'mislabelled') watch(ctx, String(found.meta.issue), session.id, session.createdAt)
         note(round[where.kind], String(found.meta.identifier))
         await refuse(ctx, client, session.id, session.id, found, where, signal)
         continue
@@ -431,7 +441,7 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
         trigger = placed(ctx, { ...found, meta: { ...found.meta, team, teamKey } }, open.ticket.execution?.repository ?? repositoryMeta(open.origin))
       } else {
         const where = route(found)
-        if (where.kind === 'misrouted' || where.kind === 'unmapped') {
+        if (where.kind === 'misrouted' || where.kind === 'unmapped' || where.kind === 'mislabelled') {
           note(round[where.kind], String(found.meta.identifier))
           await refuse(ctx, client, prompt.id, prompt.agentSession.id, found, where, signal)
           continue
@@ -458,15 +468,20 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
 
 const note = (list: string[], item: string) => { if (!list.includes(item)) list.push(item) }
 /** Says once, in the session, why a session or prompt was not taken in; `key` is the session or prompt it answers. */
-async function refuse(ctx: SourceContext, client: LinearClient, key: string, session: string, trigger: Trigger, route: Extract<Route, { kind: 'unmapped' | 'misrouted' }>,
+async function refuse(ctx: SourceContext, client: LinearClient, key: string, session: string, trigger: Trigger, route: Extract<Route, { kind: 'unmapped' | 'misrouted' | 'mislabelled' }>,
   signal: AbortSignal): Promise<void> {
   if (ctx.state.get(KEYS.seen(key))) return
   const body = route.kind === 'unmapped' ? unmappedText(trigger)
+    : route.kind === 'mislabelled' ? mislabelledText(String(trigger.meta.identifier), route)
     : `Not taken in: ${String(trigger.meta.identifier)} works in ${route.repository}, which this deployment does not serve.`
   await client.activity(session, stableUuid(`${route.kind}:${key}`), { type: 'error', body }, false, signal)
     .catch((error: unknown) => { if (!(error instanceof LinearError && error.gone)) throw error })
+  // The newest session and prompt are read again every round; a corrected label alone must not start them.
+  if (route.kind === 'mislabelled') ctx.state.set(CHAIN_KEYS.run(key), String(trigger.meta.issue))
   ctx.state.set(KEYS.seen(key), true)
 }
+export const mislabelledText = (identifier: string, { label, repository }: { label: string; repository: string }) =>
+  `Not taken in: the Repo label of ${identifier} names ${label}, but its project or team works in ${repository}. Correct the label or the project, then delegate it to the app again.`
 function unmappedText(trigger: Trigger): string {
   const project = trigger.meta.projectName ?? trigger.meta.project
   return `Not taken in: team ${String(trigger.meta.teamKey)} names no repository ${project ? `for project ${String(project)}` : 'for Issues without a project'}.`
@@ -671,12 +686,13 @@ export async function watchLinear(ctx: SourceContext, client: LinearClient, sign
         const list = (items: string[]) => `${items.slice(0, 10).join(', ')}${items.length > 10 ? ' and more' : ''}`
         const misrouted = round.misrouted.length ? `; left out ${list(round.misrouted)}` : ''
         const unmapped = round.unmapped.length ? `; no repository for ${list(round.unmapped)}: map their project or give the team a repository` : ''
+        const mislabelled = round.mislabelled.length ? `; Repo label names another repository on ${list(round.mislabelled)}` : ''
         const contextFailed = round.contextFailed ? `; parent and sub-issues unreadable: ${round.contextFailed}` : ''
         const chainFailed = round.chainFailed ? `; sub-issue chains not advanced: ${round.chainFailed}` : ''
         const policy = round.noPolicyAccessor ? '; nobody can start or stop a sub-issue chain: this dsh-superagent version cannot check the Linear policy' : ''
         const followFailed = round.followFailed ? `; pull request links or Issue completions failing: ${round.followFailed}` : ''
         report({ state: round.skipped.length || round.unknown.length ? 'error' : 'ready', at,
-          detail: `${round.sessions} sessions, ${round.prompts} prompts, ${round.unreadable} unreadable${contextFailed}${chainFailed}${followFailed}${policy}${skipped}${misrouted}${unmapped}${unknown}` })
+          detail: `${round.sessions} sessions, ${round.prompts} prompts, ${round.unreadable} unreadable${contextFailed}${chainFailed}${followFailed}${policy}${skipped}${misrouted}${unmapped}${mislabelled}${unknown}` })
       } catch (error) {
         failures++
         // A refused token or a rate limit needs no three rounds to show: no request can succeed until it passes.

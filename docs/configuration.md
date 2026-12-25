@@ -77,6 +77,7 @@ An Issue works in its project's repository when the team lists that project, els
 | The team or project names a repository the GitHub Source does not serve | Skipped. Health names the team, or `TEAM/<project name>` for a project (the project id when the entry has no name), and is `error`. |
 | The Issue's repository is not served | Not taken in. Health lists the Issue as "left out". |
 | Neither the project nor the team names a repository | Not taken in. The session gets one `error` activity. Health lists the Issue under "no repository for". |
+| A label of the group `Repo` names another repository than the project or team does, compared without the owner | Not taken in. The session gets one `error` activity that names both. Health lists the Issue under "Repo label names another repository on". |
 | The Issue's team is not configured or is disabled | dsh-superagent's scope filter drops it (`team_not_listed`). |
 
 Only a new session is routed by the Issue's current team and project. A prompt on an Issue with an open ticket follows that ticket, even after the Issue moved.
@@ -170,6 +171,7 @@ Triggers carry these `meta` fields. Undelegation and chain-stop Triggers carry o
 | `project`, `projectName` | when the Issue has a project | The project's id and name. |
 | `delegate` | session and prompt, when the Issue has a delegate | The delegate's user id. |
 | `labels` | when the Issue has labels | Label names. |
+| `repoLabels` | when the Issue has labels of the group `Repo` | Those labels' names. |
 | `documents` | when a description a person wrote links Linear documents | The linked documents' ids: the 12 hex characters that end a document link, in lower case, at most 20. For an Issue no person created, only those its person-created parent links too. |
 | `repository` | when not the primary | The repository the ticket works in. |
 | `parent` | when context was read and the Issue has a parent | The parent's id. |

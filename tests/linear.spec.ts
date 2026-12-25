@@ -25,6 +25,8 @@ const config = (overrides: Partial<z.input<typeof LinearConfigSchema>> = {}): Li
 const KEYS_OF: Record<string, string> = { [TEAM]: 'WEB', [OTHER_TEAM]: 'OPS', elsewhere: 'ELSE' }
 const issue = (team = TEAM, n = 1) => ({ id: `issue-${n}`, identifier: `${KEYS_OF[team]}-${n}`, title: 'Fix the footer', description: 'It overlaps.',
   url: `https://linear.app/x/issue/WEB-${n}`, team: { id: team, key: KEYS_OF[team]! } })
+/** A label from `name` or `Group/name`. */
+const labelNode = (path: string) => { const [name, group] = path.split('/').reverse() as [string, string?]; return { name, parent: group ? { name: group } : null } }
 const session = (id: string, at: string, fields: Partial<Session> = {}): Session => ({ id, createdAt: at, url: `https://linear.app/x/session/${id}`,
   creator: { id: OWNER, name: 'Owner' }, appUser: { id: VIEWER }, comment: null, issue: issue(), ...fields })
 const PLACEHOLDER = { id: 'c0', body: 'This thread is for an agent session with dsh.', user: null, botActor: { type: 'system', name: 'Linear' } }
@@ -465,6 +467,26 @@ describe('polling', () => {
       h.state.set(KEYS.sessions, T0); h.state.set(KEYS.prompts, T0)
       await pollLinear(h.ctx, h.client, config({ teams: [{ key: 'WEB', projects: [{ id: 'p-a', repository: 'acme/widgets' }] }] }), signal())
       expect(h.activities).toHaveLength(3)
+    })
+
+    it('takes in no Issue whose Repo label names another repository, naming both in the session once, and the Issue in health', async () => {
+      const teams = [{ key: 'WEB', repository: 'acme/widgets' }]
+      const labelled = (n: number, ...labels: string[]) => ({ ...issue(TEAM, n), labels: { nodes: labels.map(labelNode) } })
+      const wrong = labelled(1, 'hard', 'Repo/Other')
+      const h = await take(teams, [session('s1', '2026-11-12T10:01:00.000Z', { issue: wrong }),
+        session('s2', '2026-11-12T10:02:00.000Z', { issue: labelled(2, 'Repo/Widgets') }),
+        session('s3', '2026-11-12T10:03:00.000Z', { issue: labelled(3, 'other', 'Area/other') })],
+        [prompt('a1', '2026-11-12T10:04:00.000Z', { agentSession: { id: 's1', issue: wrong } })])
+      const content = { type: 'error', body: 'Not taken in: the Repo label of WEB-1 names Other, but its project or team works in acme/widgets. Correct the label or the project, then delegate it to the app again.' }
+      const refusals = () => h.activities.filter(activity => (activity.content as { type: string }).type === 'error')
+      expect(h.received.map(trigger => trigger.id)).toEqual(['linear:session:s2', 'linear:session:s3'])
+      expect(h.round).toMatchObject({ sessions: 2, prompts: 0, mislabelled: ['WEB-1'], unmapped: [], misrouted: [] })
+      expect(refusals().map(activity => [activity.agentSessionId, activity.content])).toEqual([['s1', content], ['s1', content]])
+      wrong.labels.nodes = []
+      h.state.set(KEYS.sessions, T0); h.state.set(KEYS.prompts, T0)
+      await pollLinear(h.ctx, h.client, config({ teams }), signal())
+      expect(h.received.filter(trigger => trigger.meta.issue === 'issue-1')).toEqual([])
+      expect(refusals()).toHaveLength(2)
     })
 
     it('names a project whose repository is not listed in health, and leaves its Issues out', async () => {
@@ -1426,10 +1448,10 @@ describe('chain', () => {
       ChainChild: variables => {
         const epic = epics.get(String(variables.id))
         if (gone.has(String(variables.id))) throw Object.assign(new Error('Entity not found'), { code: 'NOT_FOUND' })
-        if (epic) return { issue: { ...chainSession('x', epic, T0).issue!, state: { type: epic.state }, labels: { nodes: (epic.labels ?? []).map(name => ({ name })) } } }
+        if (epic) return { issue: { ...chainSession('x', epic, T0).issue!, state: { type: epic.state }, labels: { nodes: (epic.labels ?? []).map(labelNode) } } }
         const kid = kids.get(String(variables.id))!
         return { issue: { id: kid.id, identifier: kid.identifier, title: `Part ${kid.identifier}`, description: kid.description ?? 'Make the part.', ...kid.creator ? { creator: kid.creator } : {}, url: `https://linear.app/x/issue/${kid.identifier}`,
-          team: { id: kid.team, key: KEYS_OF[kid.team] }, delegate: null, project: null, labels: { nodes: kid.labels.map(name => ({ name })) } } }
+          team: { id: kid.team, key: KEYS_OF[kid.team] }, delegate: null, project: null, labels: { nodes: kid.labels.map(labelNode) } } }
       },
       ChainSession: variables => {
         failing('ChainSession')
@@ -1469,7 +1491,7 @@ describe('chain', () => {
     const w = {
       ...h, stub, kids, epics, foreign, sessions, prompts, tickets, created, activities, completed, failures, hooks, history, delegateReads, historyReads, delegatedReads, gone, autoTicket: true,
       redelegate(id: string, actor: Record<string, unknown> | null = { id: OWNER, name: 'Owner', app: false }, epic = 'epic-1', botActor: Record<string, unknown> | null = null) {
-        const now = new Date().toISOString()
+        const now = new Date(Math.max(Date.now(), Date.parse(String(history.get(epic)?.at(-1)?.createdAt ?? T0)) + 1)).toISOString()
         Object.assign(epics.get(epic)!, { delegate: VIEWER, updatedAt: now })
         history.set(epic, [...history.get(epic) ?? [], { id, createdAt: now, actor, botActor, toDelegate: { id: VIEWER } }])
       },
@@ -1653,6 +1675,45 @@ describe('chain', () => {
     await w.round()
     expect(w.received.map(trigger => trigger.id)).toEqual(['linear:chain:es1:kid-2'])
     expect(w.completed).toEqual(['epic-1'])
+  })
+
+  it('stops the chain at a sub-issue whose Repo label names another repository, without a session on it', async () => {
+    const w = world()
+    w.epic(); w.kid(2, { labels: ['Repo/other'] })
+    w.delegate('es1')
+    await w.round()
+    expect(w.record()).toMatchObject({ status: 'stopped', reason: 'the Repo label of WEB-2 names other, but its project or team works in acme/widgets' })
+    expect(w.created).toEqual([])
+    expect(w.received).toEqual([])
+  })
+
+  it('starts a refused Issue once it is delegated again with its Repo label corrected, and refuses it again otherwise', async () => {
+    const refusals = (w: ReturnType<typeof world>) => w.activities.filter(activity => activity.body.startsWith('Not taken in: the Repo label of WEB-10 names other')).map(activity => activity.session)
+    for (const kids of [1, 0]) {
+      const w = world()
+      const epic = w.epic()
+      if (kids) w.kid(2)
+      epic.labels = ['Repo/other']
+      const again = async (change: string) => {
+        w.redelegate(change)
+        await w.round()
+        const pending = w.state.get(CHAIN_KEYS.redelegations) as Record<string, { at: string }> | undefined
+        if (pending) w.state.set(CHAIN_KEYS.redelegations, { 'epic-1': { ...pending['epic-1'], at: new Date(Date.now() - DELEGATION_GRACE_MS).toISOString() } })
+        await w.round()
+      }
+      w.delegate('es1', 'epic-1', undefined, { createdAt: new Date(Date.now() + 1000).toISOString(), issue: { ...chainSession('x', epic, T0).issue!, labels: { nodes: epic.labels.map(labelNode) } } })
+      await again('h1')
+      expect(refusals(w)).toEqual(['es1'])
+      w.state.set(CHAIN_KEYS.watched, { 'epic-1': { ...(w.state.get(CHAIN_KEYS.watched) as Record<string, object>)['epic-1'], sessionAt: T0 } })
+      w.sessions.length = 0
+      await again('h2')
+      expect(refusals(w)).toEqual(['es1', 'es1'])
+      expect(w.received).toEqual([])
+      epic.labels = []
+      await again('h3')
+      expect(w.received.map(trigger => trigger.id)).toEqual([kids ? 'linear:chain:h3:kid-2' : 'linear:delegation:h3'])
+      expect(refusals(w)).toHaveLength(2)
+    }
   })
 
   it('restarts a stopped chain from a prompt on the delegated epic, skipping done children, and starts none from a stop', async () => {

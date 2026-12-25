@@ -42,7 +42,7 @@ const Creator = z.looseObject({ id: z.string(), app: z.boolean().nullish() })
 const Issue = z.looseObject({ id: z.string(), identifier: z.string(), title: z.string(), description: z.string().nullish(), url: z.string(), team: Team,
   creator: Creator.nullish(),
   delegate: z.looseObject({ id: z.string() }).nullish(), project: z.looseObject({ id: z.string(), name: z.string().nullish() }).nullish(),
-  labels: z.looseObject({ nodes: z.array(z.looseObject({ name: z.string() })) }).nullish(), state: z.looseObject({ type: z.string() }).nullish() })
+  labels: z.looseObject({ nodes: z.array(z.looseObject({ name: z.string(), parent: z.looseObject({ name: z.string() }).nullish() })) }).nullish(), state: z.looseObject({ type: z.string() }).nullish() })
 export const SessionSchema = z.looseObject({
   id: z.string(), createdAt: z.string(), url: z.string().nullish(), creator: User.nullish(), appUser: User.nullish(),
   comment: z.looseObject({ id: z.string(), body: z.string().nullish(), user: User.extend({ app: z.boolean().nullish() }).nullish(),
@@ -57,7 +57,7 @@ export type Prompt = z.infer<typeof PromptSchema>
 const PageInfo = z.looseObject({ hasNextPage: z.boolean(), endCursor: z.string().nullish() })
 const Page = z.looseObject({ nodes: z.array(z.unknown()), pageInfo: PageInfo })
 
-const ISSUE_FIELDS = 'id identifier title description url creator { id app } team { id key } delegate { id } project { id name } labels { nodes { name } }'
+const ISSUE_FIELDS = 'id identifier title description url creator { id app } team { id key } delegate { id } project { id name } labels { nodes { name parent { name } } }'
 const SESSIONS = `query($after: String) { agentSessions(first: 25, after: $after, orderBy: createdAt) {
   nodes { id createdAt url creator { id name } appUser { id name } comment { id body user { id name app } botActor { type name } } issue { ${ISSUE_FIELDS} } }
   pageInfo { hasNextPage endCursor } } }`
