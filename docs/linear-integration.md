@@ -82,7 +82,7 @@ Each activity id is a deterministic UUID in v4 layout, derived from a seed such 
 | An Issue context error on a new session or `start` prompt | The session or prompt is held for up to 10 minutes, failing the round, then answered with an error activity and dropped. |
 | An error reading all labels of an Issue that came with 20 | As above, unless the session was already taken in or answered. |
 | An Issue context error on a chain sub-issue | The sub-issue is taken in without context. |
-| A pull request link, Issue completion or progress message error | Retried each round for up to 24 hours after the first failure, counted in health as "pull request links, Issue completions or progress messages failing". Then given up with a log line. |
+| A pull request link, Issue completion or progress message error | Retried each round for up to 24 hours after the first failure, counted in health as "pull request links, Issue completions or progress messages failing". Then given up with a log line. A progress message is retried at growing intervals, from 10 seconds up to 5 minutes; a question or a changed state goes out in the next round. |
 | Any other error while showing progress | Counted in health as "progress not shown in sessions". It comes last in the round, so stops and chains are handled first. |
 | Any error on the team list, an `issues` chunk, or an undelegation history read | Swallowed. The round goes on: teams are reported unverified, the chunk waits for the next check, or the stop is unattributed. |
 | Any error while advancing a chain or checking re-delegation | Counted in health as "sub-issue chains not advanced". The round goes on. |
@@ -115,7 +115,7 @@ The mapping from activity to state follows Linear's description of the activity 
 | Every check on that pull request's head commit finished | "CI on Pull request #12 at 1a2b3c4 passed.", or how many checks failed; again when the outcome on that commit changes | `tickets.changed`, `meta.checks` on the pull request's Thread |
 
 - A question or result is dsh-superagent's own message. It marks a question with `question` on the message: `waits` goes out as an `elicitation`; `continues`, for a question whose default the worker follows, as a `response` with the signal `continue`, so that the session stays `active`. Without that mark a question goes out as a plain `response`.
-- While the session waits for a person, news about the pull request is held back, as it would hide the question. After a result, or while no worker runs, it goes out as a `response`, so that the session stays `complete`. The next start is then announced with "Working again.".
+- While the session waits for a person, news about the pull request is held back, as it would hide the question. The ticket is read again before each message, so a question that arrives during a round also holds back the rest. After a result, or while no worker runs, it goes out as a `response`, so that the session stays `complete`. The next start is then announced with "Working again.".
 - Tickets already open when the Source first runs with this get no messages about what happened before. Their current stage is read once, so that news does not hide a question they wait on.
 - The text of a question names its default because dsh-superagent's prompts ask for it; the Source sends that text unchanged.
 

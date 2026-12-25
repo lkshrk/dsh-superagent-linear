@@ -5,10 +5,13 @@ import type { Checks, SourceContext, Ticket, TicketCursor, TicketStage } from '.
 
 export const PROGRESS_KEYS = { cursor: 'linear-stage-cursor', tickets: 'linear-progress' }
 const PAGE = 500
+const RETRY_MAX_MS = 5 * 60_000
+/** The first retry comes with the next round; from then on the wait doubles. */
+const retryDelay = (failures: number) => failures < 2 ? 0 : Math.min(10_000 * 2 ** (failures - 1), RETRY_MAX_MS)
 
 type Shown = 'queued' | 'working' | 'asking' | 'stuck' | 'review'
 /** `since` and `step` number the activities; `pulls` lists the Threads announced as opened, `checks` the commit and CI outcome announced, by Thread. */
-export interface Progress { since: string; step: number; stage?: TicketStage; shown?: Shown; started?: boolean; pulls: string[]; checks: Record<string, string> }
+export interface Progress { since: string; step: number; stage?: TicketStage; shown?: Shown; started?: boolean; pulls: string[]; checks: Record<string, string>; retry?: { seed: string; count: number; at: string } }
 
 function shownFor(stage: TicketStage | undefined, position: number): Shown | undefined {
   if (position > 0) return 'queued'
@@ -88,9 +91,22 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
     const origin = ticket && originOf(ticket)
     if (!ticket || ticket.ended || !origin) { delete all[id]; save(); continue }
     const session = String(origin.meta.session)
-    const post = async (seed: string, content: ActivityContent, ephemeral = false, target = session): Promise<boolean> =>
-      await attempt(ctx, round, id, `progress:${seed}`, `showing progress in session ${target}`,
+    const post = async (seed: string, content: ActivityContent, ephemeral = false, target = session): Promise<boolean> => {
+      if (content.type !== 'elicitation') {
+        // Read again before each post, as a question may have gone out since the round began.
+        const attention = ctx.tickets.get(id)?.attention
+        if (attention && !attention.default) return false
+        if (progress.retry?.seed === seed && Date.now() < Date.parse(progress.retry.at)) { round.followFailed++; return false }
+      }
+      const posted = await attempt(ctx, round, id, `progress:${seed}`, `showing progress in session ${target}`,
         () => client.activity(target, stableUuid(`progress:${id}:${seed}`), content, ephemeral, signal))
+      if (!posted) {
+        const count = (progress.retry?.seed === seed ? progress.retry.count : 0) + 1
+        progress.retry = { seed, count, at: new Date(Date.now() + retryDelay(count)).toISOString() }
+        save()
+      }
+      return posted
+    }
 
     const position = queue.indexOf(id) + 1
     const shown = shownFor(progress.stage, position)

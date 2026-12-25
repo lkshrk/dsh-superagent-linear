@@ -281,7 +281,7 @@ The Source reports one health entry, `linear`. Its detail lists the round's coun
 | `Repo label names another repository on …` | Correct these Issues' `Repo` label or project, then delegate them again. |
 | `parent and sub-issues unreadable: n` | Context reads failed. The sessions are held; see below. A chain sub-issue whose context read failed is taken in without context. |
 | `sub-issue chains not advanced: n` | A chain or re-delegation read failed. It retries next round. |
-| `pull request links, Issue completions or progress messages failing: n` | A follow-up failed. It retries each round for up to 24 hours after its first failure, then gives up with a log line. |
+| `pull request links, Issue completions or progress messages failing: n` | A follow-up failed. It retries each round (a progress message at intervals growing to 5 minutes) for up to 24 hours after its first failure, then gives up with a log line. |
 | `nobody can start or stop a sub-issue chain: …` | dsh-superagent is older than `e16b265` and has no `admits`. |
 | `n failed polls in a row; last: <error>` | Three rounds failed in a row, or a refused token or rate limit blocks every request. Health is `error`. When held sessions failed the round, the detail ends with `; parent and sub-issues unreadable: n`. |
 

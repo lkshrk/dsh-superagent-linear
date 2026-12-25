@@ -3214,15 +3214,19 @@ describe('progress', () => {
   function progressing(options: { before?: Ticket[]; threads?: Record<string, Record<string, unknown>> } = {}) {
     const said: { session: string; type: string; body: string; ephemeral?: boolean }[] = []
     const failures = { count: 0, afterStore: 0, lookup: 0 }
+    const hooks: { said?: () => void } = {}
+    let tries = 0
     const ids = new Set<string>()
     const stub = linear({
       agentSessions: () => ({ agentSessions: page([]) }), agentActivities: () => ({ agentActivities: page([]) }),
       agentActivityCreate: variables => {
+        tries++
         if (failures.count) { failures.count--; throw new Error('Internal error') }
         const input = variables.input as { id: string; agentSessionId: string; ephemeral?: boolean; content: { type: string; body: string } }
         if (ids.has(input.id)) throw new Error('Conflict: id already in use')
         ids.add(input.id)
         said.push({ session: input.agentSessionId, ...input.content, ...input.ephemeral ? { ephemeral: true } : {} })
+        hooks.said?.()
         if (failures.afterStore) { failures.afterStore--; throw new Error('Timeout') }
         return { agentActivityCreate: { success: true } }
       },
@@ -3240,7 +3244,7 @@ describe('progress', () => {
     h.ctx.tickets.open = () => tickets.filter(ticket => !ticket.ended)
     h.ctx.tickets.changed = (_after, limit) => ({ items: changes.splice(0, limit), next: { at: T0, id: 'x' } })
     h.ctx.tickets.queue = () => queue
-    return { ...h, said, failures, threads, tickets,
+    return { ...h, said, failures, hooks, tries: () => tries, threads, tickets,
       ticket(id = 't1', triggerId = origin.id): Ticket { const ticket: Ticket = { id, origin: { triggerId, triggerIds: [triggerId] } }; tickets.push(ticket); return ticket },
       async round(ticket?: Ticket, stage?: TicketStage, waiting: string[] = []) {
         if (ticket && stage) changes = [{ ticket, stage }]
@@ -3342,7 +3346,8 @@ describe('progress', () => {
     const w = progressing({ before: [before], threads: { 'github:7': { url: 'https://github.com/o/r/pull/7' } } })
     await w.round()
     before.follows = [{ thread: 'github:7', own: true }]
-    expect((await w.round()).said).toEqual([])
+    const held = await w.round()
+    expect([held.said, held.round.progressFailed]).toEqual([[], undefined])
     expect((await w.round(before, WORKING)).said).toHaveLength(1)
   })
 
@@ -3456,6 +3461,75 @@ describe('progress', () => {
     expect(round.progressFailed).toBe('Error: database is locked')
     expect(order.at(-1)).toBe(PROGRESS_KEYS.cursor)
     expect(order).toContain(CHAIN_KEYS.chains)
+  })
+
+  it('posts nothing over a question that arrives while the round is still posting', async () => {
+    const w = progressing({ threads: { 'github:41': { url: URL } } })
+    await w.round()
+    const first = w.ticket('t1'), second = w.ticket('t2')
+    await w.round(first, WORKING); await w.round(second, WORKING)
+    for (const ticket of [first, second]) ticket.follows = [{ thread: 'github:41', own: true }]
+    w.hooks.said = () => { second.attention = { question: 'Blue or green?' } }
+    expect((await w.round()).said).toHaveLength(1)
+    w.hooks.said = undefined
+    expect((await w.round(second, person('answer'))).said).toEqual([])
+    second.attention = undefined
+    expect((await w.round(second, WORKING)).said.map(([, body]) => body)).toEqual(['Working again.', expect.stringMatching(/^Opened /)])
+  })
+
+  it('does not say that work goes on over a question that just arrived', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    ticket.attention = { question: 'Blue or green?' }
+    expect((await w.round(ticket, WORKING)).said).toEqual([])
+  })
+
+  it('goes on with news while a question with a default is open', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    ticket.attention = { question: 'Blue or green?', default: 'Blue' }
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Started.']])
+  })
+
+  it('says at once that the worker is stuck while an earlier message waits for its retry', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    w.failures.count = 2
+    await w.round(ticket, WORKING); await w.round()
+    const waiting = w.tries()
+    await w.round()
+    expect(w.tries()).toBe(waiting)
+    expect((await w.round(ticket, person('blocked'))).said).toHaveLength(1)
+  })
+
+  it('retries a failing message ever more slowly, at most 5 minutes apart, but a question every round', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-11-12T12:00:00.000Z') })
+    try {
+      const w = progressing()
+      await w.round()
+      const ticket = w.ticket()
+      w.failures.count = Infinity
+      await w.round(ticket, WORKING)
+      const start = Date.now(), at: number[] = [0]
+      while (Date.now() - start < 1_200_000) {
+        vi.setSystemTime(Date.now() + 10_000)
+        const before = w.tries()
+        expect((await w.round()).round.followFailed).toBe(1)
+        if (w.tries() > before) at.push((Date.now() - start) / 1000)
+      }
+      expect(at).toEqual([0, 10, 30, 70, 150, 310, 610, 910])
+      ticket.attention = { question: 'Blue or green?', default: 'Blue' }
+      const before = w.tries()
+      await w.round(ticket, person('answer')); await w.round()
+      expect(w.tries()).toBe(before + 2)
+      w.failures.count = 0
+      expect((await w.round()).said).toHaveLength(1)
+      ticket.attention = undefined
+      expect((await w.round(ticket, WORKING)).said).toHaveLength(1)
+    } finally { vi.useRealTimers() }
   })
 
   it('gives each message its own day of retries', async () => {
