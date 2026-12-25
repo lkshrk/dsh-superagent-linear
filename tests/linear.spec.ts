@@ -36,7 +36,7 @@ const prompt = (id: string, at: string, fields: Partial<Prompt> = {}): Prompt =>
   user: { id: OWNER, name: 'Owner' }, agentSession: { id: 's1', issue: issue() }, ...fields })
 
 /** A stand-in Linear: the token endpoint and GraphQL by the operation each request names. */
-function linear(handlers: Record<string, (variables: Record<string, unknown>) => unknown> = {}) {
+function linear(handlers: Record<string, (variables: Record<string, unknown>, query: string) => unknown> = {}) {
   const calls: { url: string; init: RequestInit; query?: string; variables?: Record<string, unknown> }[] = []
   let token = 0, limited = 0, down = false
   const valid = new Set<string>()
@@ -62,7 +62,7 @@ function linear(handlers: Record<string, (variables: Record<string, unknown>) =>
     if (query.includes('EpicCheck') && !operation) return Response.json({ data: { issue: { children: page([]) } } })
     if (query.includes('teams(') && operation === 'teams(') return Response.json({ errors: [{ message: 'Internal error' }] })
     if (!operation) return Response.json({ errors: [{ message: `unexpected ${query.slice(0, 40)}` }] })
-    try { return Response.json({ data: handlers[operation]!(variables) }) }
+    try { return Response.json({ data: handlers[operation]!(variables, query) }) }
     catch (error) { return Response.json({ errors: [{ message: String((error as Error).message), extensions: { code: (error as { code?: string }).code } }] }) }
   })
   const client = new LinearClient(() => config(), { tokenUrl: 'https://linear.test/oauth/token', apiUrl: 'https://linear.test/graphql' }, fetcher as typeof fetch)
@@ -488,6 +488,39 @@ describe('polling', () => {
       await pollLinear(h.ctx, h.client, config({ teams }), signal())
       expect(h.received.filter(trigger => trigger.meta.issue === 'issue-1')).toEqual([])
       expect(refusals()).toHaveLength(2)
+    })
+
+    it('asks both polls for at most 20 labels with their group, and checks every label of an Issue with more', async () => {
+      const teams = [{ key: 'WEB', repository: 'acme/widgets' }]
+      const names = [...Array.from({ length: 49 }, (_, n) => `l${n}`), 'x', 'Repo/other']
+      const labelled = (n: number, labels: string[]) => ({ ...issue(TEAM, n), labels: { nodes: labels.map(labelNode) } })
+      const many = labelled(1, names.slice(0, 20)), fits = labelled(2, names.slice(0, 19))
+      let down = true
+      const reads: unknown[] = []
+      const stub = linear({ agentSessions: () => ({ agentSessions: page([session('s1', '2026-11-12T10:01:00.000Z', { issue: many }), session('s2', '2026-11-12T10:02:00.000Z', { issue: fits })]) }),
+        agentActivities: () => ({ agentActivities: page([prompt('a1', '2026-11-12T10:04:00.000Z', { agentSession: { id: 's1', issue: many } })]) }),
+        agentActivityCreate: () => ({ agentActivityCreate: { success: true } }),
+        IssueLabels: variables => {
+          reads.push(variables)
+          if (down) throw new Error('Internal error')
+          const start = Number(variables.after ?? 0)
+          return { issue: { labels: { nodes: names.slice(start, start + 50).map(labelNode), pageInfo: { hasNextPage: start + 50 < names.length, endCursor: String(start + 50) } } } }
+        } })
+      const h = context()
+      h.state.set(KEYS.sessions, T0); h.state.set(KEYS.prompts, T0)
+      await expect(pollLinear(h.ctx, stub.client, config({ teams }), signal())).rejects.toThrow('not taken in')
+      expect(h.received.map(trigger => trigger.id)).toEqual(['linear:session:s2'])
+      expect([h.state.get(KEYS.sessions), h.state.get(KEYS.prompts)]).toEqual([T0, T0])
+      down = false
+      reads.length = 0
+      const round = await pollLinear(h.ctx, stub.client, config({ teams }), signal())
+      expect(round.mislabelled).toEqual(['WEB-1'])
+      expect(h.received.filter(trigger => trigger.meta.issue === 'issue-1')).toEqual([])
+      expect(reads).toEqual([{ id: 'issue-1' }, { id: 'issue-1', after: '50' }, { id: 'issue-1' }, { id: 'issue-1', after: '50' }])
+      const polls = stub.calls.flatMap(call => call.query && /agent(Sessions|Activities)\(first/.test(call.query) ? [call.query] : [])
+      expect(stub.calls.find(call => call.query?.includes('IssueLabels'))!.query).toContain('nodes { name parent { name } } pageInfo { hasNextPage endCursor }')
+      expect(polls).toHaveLength(4)
+      for (const query of polls) expect(query).toContain('labels(first: 20) { nodes { name parent { name } } }')
     })
 
     it('names a project whose repository is not listed in health, and leaves its Issues out', async () => {
@@ -1149,6 +1182,14 @@ it('makes a configured team Linear does not know a health error', async () => {
     { id: '', key: 'NOPE', repository: 'acme/widgets', enabled: true }] }))
   expect(health).toMatchObject({ state: 'error', detail: expect.stringContaining('teams NOPE not found in Linear') })
 })
+it('lists the Issues whose Repo label names another repository in health', async () => {
+  const labelled = { ...issue(), labels: { nodes: [labelNode('Repo/other')] } }
+  const stub = linear({ agentSessions: () => ({ agentSessions: page([session('s1', '2026-11-12T10:01:00.000Z', { issue: labelled })]) }),
+    agentActivities: () => ({ agentActivities: page([]) }), agentActivityCreate: () => ({ agentActivityCreate: { success: true } }) })
+  const { health, received } = await healthOf(stub, config({ teams: [{ id: '', key: 'WEB', repository: 'acme/widgets', enabled: true }] }))
+  expect(received).toEqual([])
+  expect(health).toMatchObject({ state: 'ready', detail: expect.stringContaining('; Repo label names another repository on WEB-1') })
+})
 it('keeps taking sessions in when the team list cannot be read, and says the teams are unverified', async () => {
   const stub = linear({ 'teams(': () => ({}), agentSessions: () => ({ agentSessions: page([session('s1', '2026-11-12T10:01:00.000Z')]) }),
     agentActivities: () => ({ agentActivities: page([]) }), agentActivityCreate: () => ({ agentActivityCreate: { success: true } }) })
@@ -1430,13 +1471,16 @@ describe('chain', () => {
       IssueContext: variables => {
         failing('IssueContext')
         const id = String(variables.id), epic = epics.get(id), kid = kids.get(id)
-        if (epic) return { issue: { parent: null, children: { nodes: kidsOf(id).map(k => ({ identifier: k.identifier, title: 'Part', state: { type: k.state } })), pageInfo: { hasNextPage: false } } } }
+        if (epic) return { issue: { parent: null, children: { nodes: kidsOf(id).map(k => ({ identifier: k.identifier, title: 'Part', state: { type: k.state } })), pageInfo: { hasNextPage: epic.more } } } }
         const parent = kid && epics.get(kid.epic)
         return { issue: { parent: parent ? { id: parent.id, identifier: parent.identifier, title: 'The epic', url: `https://linear.app/x/issue/${parent.identifier}`, description: parent.description ?? 'Epic text.',
           ...parent.creator ? { creator: parent.creator } : {} } : null,
           children: { nodes: [], pageInfo: { hasNextPage: false } } } }
       },
-      EpicCheck: variables => ({ issue: { children: page(kidsOf(String(variables.id)).map(kid => ({ state: { type: kid.state } }))) } }),
+      EpicCheck: (variables, query) => {
+        const all = kidsOf(String(variables.id)), first = Number(/children\(first: (\d+)\)/.exec(query)![1])
+        return { issue: { children: { nodes: all.slice(0, first).map(kid => ({ state: { type: kid.state } })), pageInfo: { hasNextPage: all.length > first || !!epics.get(String(variables.id))?.more } } } }
+      },
       ChainRead: variables => {
         failing('ChainRead')
         const epic = epics.get(String(variables.id))!
@@ -1688,6 +1732,38 @@ describe('chain', () => {
     expect(w.received).toEqual([])
   })
 
+  it('stops the chain from its session after the epic\'s Repo label or team changed, and still starts none there', async () => {
+    for (const change of [{ labels: { nodes: [labelNode('Repo/other')] } }, { team: { id: 'team-x', key: 'ELSE' } }]) {
+      const w = world()
+      w.epic(); w.kid(2)
+      w.delegate('es1')
+      await w.round()
+      const moved = { ...chainSession('x', w.epics.get('epic-1')!, T0).issue!, ...change }
+      w.prompt('p1', 'epic-1', { signal: 'stop', content: { body: '' }, agentSession: { id: 'es1', issue: moved } })
+      await w.round()
+      expect(w.record()).toMatchObject({ status: 'stopped', reason: 'stop requested in Linear' })
+      expect(w.received.at(-1)).toMatchObject({ id: 'linear:chain-stop:es1:kid-2', meta: { signal: 'stop' } })
+      w.prompt('p2', 'epic-1', { content: { body: 'start' }, agentSession: { id: 'es1', issue: moved } })
+      await w.round()
+      expect(w.record()).toMatchObject({ run: 'es1', status: 'stopped' })
+    }
+  })
+
+  it('does not pass a refused prompt, nor a refused stop, on to the ticket the Issue gets later', async () => {
+    for (const signal of [undefined, 'stop']) {
+      const w = world()
+      w.epic().labels = ['Repo/other']
+      const wrong = { ...chainSession('x', w.epics.get('epic-1')!, T0).issue!, labels: { nodes: [labelNode('Repo/other')] } }
+      w.prompt('p1', 'epic-1', { ...signal ? { signal } : {}, content: { body: 'go on' }, agentSession: { id: 'es1', issue: wrong } })
+      expect((await w.round()).mislabelled).toEqual(['WEB-10'])
+      const origin = sessionTrigger(chainSession('es2', w.epics.get('epic-1')!, T0), VIEWER)!
+      await w.ctx.receive(origin)
+      w.tickets.push({ id: 't-own', origin: { triggerId: origin.id, triggerIds: [origin.id] } })
+      await w.round()
+      expect(w.received.map(trigger => trigger.id)).toEqual([origin.id])
+    }
+  })
+
   it('starts a refused Issue once it is delegated again with its Repo label corrected, and refuses it again otherwise', async () => {
     const refusals = (w: ReturnType<typeof world>) => w.activities.filter(activity => activity.body.startsWith('Not taken in: the Repo label of WEB-10 names other')).map(activity => activity.session)
     for (const kids of [1, 0]) {
@@ -1697,17 +1773,18 @@ describe('chain', () => {
       epic.labels = ['Repo/other']
       const again = async (change: string) => {
         w.redelegate(change)
-        await w.round()
+        const first = await w.round()
         const pending = w.state.get(CHAIN_KEYS.redelegations) as Record<string, { at: string }> | undefined
         if (pending) w.state.set(CHAIN_KEYS.redelegations, { 'epic-1': { ...pending['epic-1'], at: new Date(Date.now() - DELEGATION_GRACE_MS).toISOString() } })
-        await w.round()
+        const second = await w.round()
+        return [...first.mislabelled, ...second.mislabelled]
       }
       w.delegate('es1', 'epic-1', undefined, { createdAt: new Date(Date.now() + 1000).toISOString(), issue: { ...chainSession('x', epic, T0).issue!, labels: { nodes: epic.labels.map(labelNode) } } })
       await again('h1')
       expect(refusals(w)).toEqual(['es1'])
       w.state.set(CHAIN_KEYS.watched, { 'epic-1': { ...(w.state.get(CHAIN_KEYS.watched) as Record<string, object>)['epic-1'], sessionAt: T0 } })
       w.sessions.length = 0
-      await again('h2')
+      expect(await again('h2')).toEqual(['WEB-10'])
       expect(refusals(w)).toEqual(['es1', 'es1'])
       expect(w.received).toEqual([])
       epic.labels = []
@@ -2268,6 +2345,109 @@ describe('chain', () => {
     await closedKids.round()
     expect(closedKids.received.map(trigger => trigger.meta.kind)).toEqual(['prompt'])
     expect(closedKids.stub.calls.filter(call => call.query?.includes('EpicCheck'))).toHaveLength(0)
+  })
+
+  describe('long after the last session or prompt', () => {
+    const HOUR = 3600_000
+    beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'], now: Date.parse(T0) + HOUR }) })
+    afterEach(() => { vi.useRealTimers() })
+    /** Runs rounds with the source's own hourly pruning until every marker written before is past the horizon. */
+    async function ageOut(w: ReturnType<typeof world>) {
+      for (const pass of [2 * HOUR, 2 * HOUR, CLOSE_HORIZON_MS + HOUR, 2 * HOUR, 2 * HOUR]) { vi.setSystemTime(Date.now() + pass); await w.round() }
+    }
+    const work = (w: ReturnType<typeof world>) => w.received.filter(trigger => trigger.meta.issue === 'epic-1')
+
+    it('never starts work from the session that started a finished chain', async () => {
+      const w = world()
+      w.epic(); w.kid(2)
+      w.delegate('es1')
+      w.state.set('linear-chain-run:old', 'epic-0')
+      await w.round()
+      w.close(2)
+      await w.round()
+      expect(w.completed).toEqual(['epic-1'])
+      await ageOut(w)
+      expect(w.state.has('linear-chain-run:old')).toBe(false)
+      expect(work(w)).toEqual([])
+    })
+    it('never starts work from a prompt a chain answered', async () => {
+      const w = world()
+      w.epic(); w.kid(2)
+      w.prompt('p1', 'epic-1', { content: { body: 'start' } })
+      await w.round()
+      expect(w.record()).toMatchObject({ run: 'p1' })
+      w.close(2)
+      await w.round()
+      await ageOut(w)
+      expect(work(w)).toEqual([])
+    })
+    it('never starts work from an answered session or prompt that was unreadable meanwhile', async () => {
+      for (const kind of ['sessions', 'prompts'] as const) {
+        const w = world()
+        w.epic(); w.kid(2)
+        if (kind === 'sessions') w.delegate('es1')
+        else w.prompt('p1', 'epic-1', { content: { body: 'start' } })
+        await w.round()
+        w.close(2)
+        await w.round()
+        const items: unknown[] = w[kind], [answered] = items
+        items[0] = { createdAt: (answered as { createdAt: string }).createdAt }
+        await ageOut(w)
+        items[0] = answered
+        await w.round()
+        expect(work(w)).toEqual([])
+      }
+    })
+  })
+
+  it('does not pass an answered stop on to the ticket the Issue gets later, nor start a chain from a prompt a ticket took in', async () => {
+    const w = world()
+    w.epic(); w.kid(2)
+    w.delegate('es1')
+    await w.round()
+    w.prompt('p1', 'epic-1', { signal: 'stop', content: { body: '' } })
+    await w.round()
+    expect(w.record()).toMatchObject({ status: 'stopped' })
+    w.close(2)
+    const origin = sessionTrigger(chainSession('es2', w.epics.get('epic-1')!, T0), VIEWER)!
+    await w.ctx.receive({ ...origin, human: true })
+    w.tickets.push({ id: 't-own', origin: { triggerId: origin.id, triggerIds: [origin.id] } })
+    await w.round()
+    expect(w.received.filter(trigger => trigger.meta.kind === 'prompt')).toEqual([])
+    w.prompt('p2', 'epic-1', { content: { body: 'start' } })
+    await w.round()
+    expect(w.received.filter(trigger => trigger.meta.kind === 'prompt').map(trigger => trigger.id)).toEqual(['linear:prompt:p2'])
+    w.tickets.at(-1)!.ended = { at: new Date().toISOString() }
+    w.kid(3)
+    await w.round()
+    expect(w.record()).toMatchObject({ run: 'es1', status: 'stopped' })
+    expect(w.startedKids()).toEqual(['WEB-2'])
+  })
+
+  it('counts sub-issues past the first page as open, and reads more than the first', async () => {
+    const w = world()
+    w.epic().more = true
+    w.kid(2, { state: 'completed' })
+    w.delegate('es1')
+    await w.round()
+    expect(w.received).toEqual([])
+    expect(w.record()).toMatchObject({ run: 'es1' })
+    const later = world()
+    later.epic(); later.kid(2, { state: 'completed' }); later.kid(3)
+    later.prompt('p1', 'epic-1', { content: { body: 'thanks' } })
+    await later.round()
+    expect(later.received).toEqual([])
+    const check = later.stub.calls.find(call => call.query?.includes('EpicCheck'))
+    expect(check?.query).toContain('children(first: 30)')
+  })
+
+  it('leaves an Issue with open sub-issues that it never saw alone when someone delegates it', async () => {
+    const w = world()
+    w.epic(); w.kid(2)
+    w.redelegate('h1')
+    await w.round()
+    expect(w.historyReads).toEqual([])
+    expect(w.record()).toBeUndefined()
   })
 
   it('starts the chain of an Issue delegated with Linear\'s own thread comment, and asks for "start" when its sub-issues are unreadable', async () => {

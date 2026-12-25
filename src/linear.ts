@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { LinearClient, LinearError, READ_PAGES, stableUuid, type ActivityContent, type IssueContext, type IssueStatus, type Prompt, type Read, type Session, type Undelegation } from './linear-api.ts'
 import type { OutboundMessage, SourceContext, SourceKind, Ticket, Trigger } from './types.ts'
 import { Waker } from './webhook.ts'
-import { CHAIN_KEYS, advanceChains, epicMention, epicPrompt, followDelegations, holdUnreadable, isEpic, mayControl, ownSession, refuseDelegation, releaseHold, startChain, unreadableText, watch } from './linear-chain.ts'
+import { CHAIN_KEYS, chainOf, advanceChains, epicMention, epicPrompt, followDelegations, holdUnreadable, isEpic, mayControl, ownSession, refuseDelegation, releaseHold, startChain, unreadableText, watch } from './linear-chain.ts'
 import { showProgress } from './linear-progress.ts'
 
 export const SOURCE = 'linear'
@@ -371,11 +371,11 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
   for (const session of sessions.items) {
     if (signal.aborted) throw new Error('The Linear Source stopped during the read')
     if (ownSession(ctx, session.id)) continue
-    const found = sessionTrigger(session, viewer)
-    if (!found) continue
-    const where = route(found)
-    const trigger = placed(ctx, found, where.kind === 'served' ? where.repository : undefined)
+    if (!session.issue || !sessionTrigger(session, viewer)) continue
     try {
+      const found = sessionTrigger({ ...session, issue: await client.withAllLabels(session.issue, signal) }, viewer)!
+      const where = route(found)
+      const trigger = placed(ctx, found, where.kind === 'served' ? where.repository : undefined)
       if (where.kind === 'unmapped' || where.kind === 'misrouted' || where.kind === 'mislabelled') {
         // Known from here on, so that delegating the Issue again is noticed once its label is right.
         if (where.kind === 'mislabelled') watch(ctx, String(found.meta.issue), session.id, session.createdAt)
@@ -433,8 +433,10 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
     if (signal.aborted) throw new Error('The Linear Source stopped during the read')
     const issueId = prompt.agentSession.issue?.id
     const open = issueId ? openTicketOf(issueId) : undefined
-    const found = promptTrigger(prompt, viewer, !open)
+    let found = promptTrigger(prompt, viewer, !open)
     if (!found) continue
+    // The newest prompt is read again every round: one answered here must not reach a later ticket, one a ticket took in must not start a chain.
+    if (open ? ctx.state.get(CHAIN_KEYS.run(prompt.id)) || ctx.state.get(KEYS.seen(prompt.id)) : ctx.triggers.get(found.id)) continue
     try {
       let trigger: Trigger
       let served = false
@@ -442,6 +444,10 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
         const { team, teamKey } = open.origin.meta
         trigger = placed(ctx, { ...found, meta: { ...found.meta, team, teamKey } }, open.ticket.execution?.repository ?? repositoryMeta(open.origin))
       } else {
+        // A running chain can be stopped from its session wherever its epic belongs by now.
+        if (chainOf(ctx, issueId!)?.status === 'running' && await epicPrompt(ctx, client, prompt, found, viewer, config.chainParallel, signal)) continue
+        const issue = await client.withAllLabels(prompt.agentSession.issue!, signal)
+        found = promptTrigger({ ...prompt, agentSession: { ...prompt.agentSession, issue } }, viewer, true)!
         const where = route(found)
         if (where.kind === 'misrouted' || where.kind === 'unmapped' || where.kind === 'mislabelled') {
           note(round[where.kind], String(found.meta.identifier))
@@ -464,12 +470,13 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
   await showProgress(ctx, client, round, signal)
   await followIssues(ctx, client, config, viewer, round, signal, !sessionsFailed && !ctx.state.get(KEYS.sessionsBacklog))
   await advanceChains(ctx, client, config, viewer, round, signal)
-  prune(ctx)
+  const complete = !sessions.unreadable && !prompts.unreadable && !ctx.state.get(KEYS.sessionsBacklog) && !ctx.state.get(KEYS.promptsBacklog)
+  prune(ctx, complete ? new Set([...sessions.items, ...prompts.items].map(item => item.id)) : undefined)
   if (failed || sessionsFailed) throw new RoundFailed('A Linear session or prompt was not taken in; the next round reads it again', round)
   return round
 }
 
-const note = (list: string[], item: string) => { if (!list.includes(item)) list.push(item) }
+export const note = (list: string[], item: string) => { if (!list.includes(item)) list.push(item) }
 /** Says once, in the session, why a session or prompt was not taken in; `key` is the session or prompt it answers. */
 async function refuse(ctx: SourceContext, client: LinearClient, key: string, session: string, trigger: Trigger, route: Extract<Route, { kind: 'unmapped' | 'misrouted' | 'mislabelled' }>,
   signal: AbortSignal): Promise<void> {
@@ -497,8 +504,11 @@ const storedTime = (value: unknown): string | undefined => {
   const at = typeof value === 'object' && value !== null ? (value as { first?: unknown }).first : value
   return typeof at === 'string' && ISO_TIME.test(at) ? at : undefined
 }
-/** Hourly, drops once-only markers older than CLOSE_HORIZON_MS, except a followed ticket's; a marker without a time gets one, to age from then. */
-function prune(ctx: SourceContext): void {
+/**
+ * Hourly, drops once-only markers older than CLOSE_HORIZON_MS, except a followed ticket's; a marker without a time gets one, to age from then.
+ * The next round reads the sessions and prompts in `replayed` again, so their markers stay; without `replayed` those of all do.
+ */
+function prune(ctx: SourceContext, replayed: Set<string> | undefined): void {
   const { keys } = ctx.state
   if (!keys) return
   const last = ctx.state.get<string>(KEYS.pruned)
@@ -513,6 +523,7 @@ function prune(ctx: SourceContext): void {
     return typeof session === 'string' ? [session] : []
   }))
   const kept = (prefix: string, rest: string) => prefix === 'linear-linked:' ? sessions.has(rest.split(':')[0]!)
+    : prefix === 'linear-seen:' || prefix === 'linear-chain-run:' ? !replayed || replayed.has(rest)
     : (prefix === 'linear-completed:' || prefix === 'linear-follow-failed:') && followed.has(rest.split(':')[0]!)
   for (const prefix of PRUNED) {
     for (const key of keys(prefix)) {

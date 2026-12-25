@@ -115,7 +115,7 @@ sequenceDiagram
 For each session after the cursor, the round:
 
 1. Skips sessions the chain opened itself, and sessions the app created.
-2. Routes the Issue to a repository (see [Routing](#routing)). A misrouted, unmapped or mislabelled Issue gets one `error` activity and is left out.
+2. Routes the Issue to a repository (see [Routing](#routing)). A misrouted, unmapped or mislabelled Issue gets one `error` activity and is left out. The polls read 20 labels per Issue to stay within Linear's hourly complexity limit; an Issue that comes with 20 has all its labels read before it is routed, and is held for the next round when that fails.
 3. Posts the ephemeral "Received." thought once per session.
 4. Reads the Issue context (parent and up to 30 sub-issues) once per new Trigger.
 5. For an Issue with open sub-issues or an active chain: a person's delegation, without a comment from a person, starts a chain when `admits` lets that person; otherwise it gets the refusal. A person's mention gets the chain status. Nothing else follows.
@@ -124,7 +124,7 @@ For each session after the cursor, the round:
 
 ### Prompts
 
-For each prompt after the cursor, the round finds an open ticket on the same Issue. With one, the prompt follows that ticket's team and repository. Without one, it is routed like a session; a misrouted, unmapped or mislabelled prompt gets one `error` activity. A routed prompt on an epic goes to the chain logic first. An exact `start` from an admitted person may start a run, a stop from one ends it, and anything else gets the status or the refusal instead of a Trigger.
+For each prompt after the cursor, the round finds an open ticket on the same Issue. With one, the prompt follows that ticket's team and repository; a prompt answered or refused before that ticket opened is skipped. A prompt on an epic whose chain is running goes to the chain without routing, so that a stop works after its label, project or team changed. Without either, it is routed like a session; a misrouted, unmapped or mislabelled prompt gets one `error` activity. A routed prompt on an epic goes to the chain logic first. An exact `start` from an admitted person may start a run, a stop from one ends it, and anything else gets the status or the refusal instead of a Trigger.
 
 A `receive` that answers `duplicate` is not counted in the round's sessions or prompts.
 
@@ -208,7 +208,7 @@ All keys live in the Source context's state store.
 | `linear-delegated-checked` | The last re-delegation check. |
 | `linear-redelegations` | Re-delegations of Issues without open sub-issues waiting to start, with the session opened for each. |
 
-Once an hour, the round drops `linear-seen:`, `linear-chain-run:`, `linear-completed:`, `linear-chain-held:`, `linear-follow-failed:` and `linear-linked:` markers older than 14 days. Markers of tickets still followed are kept. A marker stored without a time gets the current time and ages from then. Pruning needs a host whose state store lists keys (`state.keys`).
+Once an hour, the round drops `linear-seen:`, `linear-chain-run:`, `linear-completed:`, `linear-chain-held:`, `linear-follow-failed:` and `linear-linked:` markers older than 14 days. Markers of tickets still followed are kept. So are the `linear-seen:` and `linear-chain-run:` markers of the sessions and prompts read in this round, as the next round reads them again; when an item was unreadable or older pages are still unread, no marker of these two kinds is dropped. A marker stored without a time gets the current time and ages from then. Pruning needs a host whose state store lists keys (`state.keys`).
 
 ## Integration with dsh-superagent
 
