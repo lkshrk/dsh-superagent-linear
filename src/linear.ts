@@ -197,7 +197,7 @@ const SUB_ISSUE_STATES: Record<string, string> = { completed: 'done', canceled: 
 export const PARENT_DESCRIPTION_LIMIT = 1500
 const SUB_ISSUES_SHOWN = 8
 const PARENT_TITLE_LIMIT = 80
-const oneLine = (text: string, limit: number) => {
+export const oneLine = (text: string, limit: number) => {
   const flat = text.replace(/\s+/g, ' ').trim()
   return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat
 }

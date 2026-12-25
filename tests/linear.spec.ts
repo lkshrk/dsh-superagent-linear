@@ -3449,6 +3449,82 @@ describe('progress', () => {
     }
   })
 
+  describe('a question answered elsewhere', () => {
+    const input = (triggerId: string, at: string) => ({ kind: 'trigger', triggerId, at, human: true as const })
+    const ASKED = '2026-11-12T10:01:00.000Z', LATER = '2026-11-12T10:02:00.000Z', LAST = '2026-11-12T10:03:00.000Z'
+    async function asking(attention: Partial<NonNullable<Ticket['attention']>> = {}, raisedIn = 'linear') {
+      const w = progressing()
+      await w.round()
+      const ticket = w.ticket()
+      await w.round(ticket, WORKING)
+      const start = w.ctx.triggers.get(ticket.origin.triggerId)!
+      const says = (id: string, source: string, text: string, over: Partial<Trigger> = {}) => w.ctx.receive({ ...start, id, source, text, threads: [{ source, id }], meta: {}, ...over })
+      await says('raised', raisedIn, 'x', { channel: { source: raisedIn, thread: 'x', address: { session: 's2' } } })
+      ticket.assignments = [{ report: { at: ASKED } }]
+      ticket.inputs = [input('raised', T0)]
+      ticket.attention = { id: 'a1', question: 'Blue or green?', ...attention }
+      expect((await w.round(ticket, person('answer'))).said).toEqual([])
+      return { w, ticket, says }
+    }
+
+    it('says once in the session what the first answer was, over the open question, and then that work goes on', async () => {
+      const { w, ticket, says } = await asking()
+      await says('p1', 'signal', 'Green,\nplease\n\n> quoted: Question on Linear ENG-1')
+      await says('p2', 'signal', 'No, blue')
+      ticket.inputs!.push(input('p1', LATER))
+      w.failures.count = 1
+      expect((await w.round(ticket, person('answer'))).said).toEqual([])
+      expect((await w.round()).said).toEqual([['thought', 'The question was answered in Signal: Green, please']])
+      ticket.inputs!.push(input('p2', LAST))
+      expect((await w.round(ticket, person('answer'))).said).toEqual([])
+      ticket.attention = undefined
+      expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.']])
+    })
+
+    it('says it in the session whose message raised the question, and not for one raised outside Linear', async () => {
+      for (const [source, sessions] of [['linear', ['s2']], ['github', []]] as const) {
+        const { w, ticket, says } = await asking({ triggerId: 'raised' }, source)
+        await says('p1', 'signal', 'Green')
+        ticket.inputs!.push(input('p1', LATER))
+        await w.round(ticket, person('answer'))
+        expect(w.said.filter(item => item.body.includes('answered in')).map(item => item.session)).toEqual(sessions)
+      }
+    })
+
+    it('says nothing after an answer in Linear, a stop, or a comment on the pull request', async () => {
+      const { w, ticket, says } = await asking()
+      ticket.follows = [{ thread: 'github:12', own: true }]
+      await says('stop', 'signal', 'x', { meta: { signal: 'stop' } })
+      await says('pull', 'github', 'nit', { threads: [{ source: 'github', id: '12' }] })
+      await says('p1', 'linear', 'Green')
+      await says('p2', 'signal', 'Blue')
+      ticket.inputs!.push(input('stop', LATER), input('pull', LATER), input('p1', LATER), input('p2', LAST))
+      expect((await w.round(ticket, person('answer'))).said).toEqual([])
+    })
+
+    it('leaves the session complete when the worker handed back meanwhile', async () => {
+      const { w, ticket, says } = await asking()
+      await says('p1', 'signal', 'Green')
+      ticket.inputs!.push(input('p1', LATER))
+      ticket.attention = undefined
+      expect((await w.round(ticket, person('review'))).said).toEqual([['response', 'The question was answered in Signal: Green']])
+    })
+
+    it('does not cover a newer question, and forgets one the worker withdrew', async () => {
+      const { w, ticket, says } = await asking()
+      await says('p1', 'signal', 'Green')
+      ticket.inputs!.push(input('p1', LATER))
+      ticket.assignments = [{ report: { at: LAST } }]
+      ticket.attention = { id: 'a2', question: 'Dark or light?' }
+      expect((await w.round(ticket, person('answer'))).said).toEqual([])
+      ticket.attention = undefined
+      await w.round(ticket, WORKING)
+      await says('p2', 'signal', 'Dark')
+      ticket.inputs!.push(input('p2', '2026-11-12T10:04:00.000Z'))
+      expect((await w.round(ticket, WORKING)).said).toEqual([])
+    })
+  })
+
   it('follows Issues and chains when the progress cannot be read, and says so in health', async () => {
     const w = progressing()
     await w.round()

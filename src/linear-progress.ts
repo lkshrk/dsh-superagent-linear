@@ -1,17 +1,19 @@
 /** Shows a ticket's progress in its Linear session: queued, started, stuck, its pull request and that one's CI, each once per change. */
 import { stableUuid, type ActivityContent, type LinearClient } from './linear-api.ts'
-import { SOURCE, attempt, pullLabel, type Round } from './linear.ts'
-import type { Checks, SourceContext, Ticket, TicketCursor, TicketStage } from './types.ts'
+import { SOURCE, attempt, oneLine, pullLabel, type Round } from './linear.ts'
+import type { Checks, SourceContext, Ticket, TicketCursor, TicketStage, Trigger } from './types.ts'
 
 export const PROGRESS_KEYS = { cursor: 'linear-stage-cursor', tickets: 'linear-progress' }
 const PAGE = 500
+const ANSWER_LIMIT = 200
+const SOURCE_NAMES: Record<string, string> = { github: 'GitHub', signal: 'Signal', feishu: 'Feishu' }
 const RETRY_MAX_MS = 5 * 60_000
 /** The first retry comes with the next round; from then on the wait doubles. */
 const retryDelay = (failures: number) => failures < 2 ? 0 : Math.min(10_000 * 2 ** (failures - 1), RETRY_MAX_MS)
 
 type Shown = 'queued' | 'working' | 'asking' | 'stuck' | 'review'
-/** `since` and `step` number the activities; `pulls` lists the Threads announced as opened, `checks` the commit and CI outcome announced, by Thread. */
-export interface Progress { since: string; step: number; stage?: TicketStage; shown?: Shown; started?: boolean; pulls: string[]; checks: Record<string, string>; retry?: { seed: string; count: number; at: string } }
+/** `question` is the last one asked in Linear, `settled` once its answer was seen. `since` and `step` number the activities; `pulls` lists the Threads announced as opened, `checks` the commit and CI outcome announced, by Thread. */
+export interface Progress { since: string; step: number; stage?: TicketStage; shown?: Shown; started?: boolean; pulls: string[]; checks: Record<string, string>; question?: { id: string; at: string; session?: string; settled?: true }; retry?: { seed: string; count: number; at: string } }
 
 function shownFor(stage: TicketStage | undefined, position: number): Shown | undefined {
   if (position > 0) return 'queued'
@@ -37,6 +39,30 @@ function askedIn(ctx: SourceContext, ticket: Ticket): string | undefined {
   const channel = ticket.attention?.triggerId ? ctx.triggers.get(ticket.attention.triggerId)?.channel : undefined
   return channel?.source === SOURCE ? channel.address.session : undefined
 }
+
+/** Remembers a new question asked in Linear, with the time of the report that asked it. */
+function noteQuestion(ctx: SourceContext, ticket: Ticket, progress: Progress): boolean {
+  const { attention } = ticket
+  if (!attention?.id || attention.id === progress.question?.id) return false
+  const at = (ticket.assignments ?? []).flatMap(({ report }) => report ? [report.at] : []).sort().at(-1)
+  const raised = attention.triggerId ? ctx.triggers.get(attention.triggerId)?.channel : undefined
+  if (!at || (raised && raised.source !== SOURCE)) return false
+  const session = askedIn(ctx, ticket)
+  progress.question = { id: attention.id, at, ...session ? { session } : {} }
+  return true
+}
+/** The first message a person sent the ticket after its question; a stop or a comment on a pull request it follows is none. */
+function answerTo(ctx: SourceContext, ticket: Ticket, asked: string): Trigger | undefined {
+  const followed = (ticket.follows ?? []).map(follow => follow.thread)
+  for (const input of ticket.inputs ?? []) {
+    if (input.kind !== 'trigger' || !input.human || input.context || input.at <= asked) continue
+    const trigger = ctx.triggers.get(input.triggerId ?? '')
+    if (trigger && trigger.meta.signal !== 'stop' && !trigger.threads.some(thread => followed.includes(`${thread.source}:${thread.id}`))) return trigger
+  }
+  return undefined
+}
+const answeredText = (answer: Trigger) =>
+  `The question was answered in ${SOURCE_NAMES[answer.source] ?? answer.source}: ${oneLine(answer.text.split('\n\n> quoted: ')[0]!, ANSWER_LIMIT)}`
 
 const isChecks = (value: unknown): value is Checks => {
   const checks = value as Partial<Checks> | null | undefined
@@ -91,11 +117,11 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
     const origin = ticket && originOf(ticket)
     if (!ticket || ticket.ended || !origin) { delete all[id]; save(); continue }
     const session = String(origin.meta.session)
-    const post = async (seed: string, content: ActivityContent, ephemeral = false, target = session): Promise<boolean> => {
+    const post = async (seed: string, content: ActivityContent, ephemeral = false, target = session, settles?: string): Promise<boolean> => {
       if (content.type !== 'elicitation') {
         // Read again before each post, as a question may have gone out since the round began.
         const attention = ctx.tickets.get(id)?.attention
-        if (attention && !attention.default) return false
+        if (attention && !attention.default && !(settles && attention.id === settles)) return false
         if (progress.retry?.seed === seed && Date.now() < Date.parse(progress.retry.at)) { round.followFailed++; return false }
       }
       const posted = await attempt(ctx, round, id, `progress:${seed}`, `showing progress in session ${target}`,
@@ -106,6 +132,17 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
         save()
       }
       return posted
+    }
+
+    if (noteQuestion(ctx, ticket, progress)) save()
+    const { question } = progress
+    if (question && !question.settled) {
+      const answer = answerTo(ctx, ticket, question.at)
+      if (answer && answer.source !== SOURCE) {
+        const type = progress.stage?.stage === 'idle' || (progress.stage?.stage === 'person' && progress.stage.action === 'review') ? 'response' : 'thought'
+        if (!await post(`answered:${question.id}`, { type, body: answeredText(answer) }, false, question.session, question.id)) continue
+      }
+      if (answer || ticket.attention?.id !== question.id) { question.settled = true; save() }
     }
 
     const position = queue.indexOf(id) + 1
