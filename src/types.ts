@@ -17,14 +17,14 @@ export interface Trigger {
   url?: string
   meta: Record<string, unknown>
 }
-/** `question` marks a reply that waits for a person's answer; hosts before it never set it. */
-export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string; question?: boolean }
+/** `question` marks a reply that asks a person, and whether the work waits for the answer; hosts before it never set it. */
+export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string; question?: 'waits' | 'continues' }
 export type ReceiveResult = string
 export type ScopeResult = { listened: true; observed: boolean; row?: string } | { listened: false; reason: string }
 export type Health = { state: 'starting' | 'ready' | 'paused' | 'error'; detail: string; at?: string }
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
 export interface Ticket { id: string; follows?: Follow[]; origin: { triggerId: string; triggerIds: string[] }; execution?: { repository?: string }
-  ended?: { at: string }; issueClosed?: string }
+  ended?: { at: string }; issueClosed?: string; attention?: { question: string; default?: string } }
 export interface Thread { meta: Record<string, unknown> }
 export type TicketStage = { stage: 'person'; action: string } | { stage: 'working'; action?: string } | { stage: 'idle' } | { stage: 'ended' }
 export interface TicketCursor { at: string; id: string }

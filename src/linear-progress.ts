@@ -19,10 +19,11 @@ function shownFor(stage: TicketStage | undefined, position: number): Shown | und
   return stage.action === 'blocked' || stage.action === 'failed' ? 'stuck' : undefined
 }
 
-/** What a change to `shown` says; a question and a result are dsh-superagent's own messages. */
-function changeText(progress: Progress, shown: Shown, position: number): ActivityContent | undefined {
+/** What a change to `shown` says; a question and a result are dsh-superagent's own messages, but a question with a default did not ask the session for input. */
+function changeText(progress: Progress, shown: Shown, position: number, attention: Ticket['attention']): ActivityContent | undefined {
   if (shown === 'queued') return { type: 'thought', body: `Queued, position ${position}.` }
   if (shown === 'working') return { type: 'thought', body: progress.started ? 'Working again.' : 'Started.' }
+  if (shown === 'asking' && attention?.default) return { type: 'elicitation', body: `The worker finished with its default and now waits for your answer: ${attention.question}` }
   if (shown !== 'stuck') return undefined
   const state = progress.stage?.stage === 'person' && progress.stage.action === 'failed' ? 'has failed' : 'is blocked'
   return { type: 'error', body: `The worker ${state} and waits for a person. Write in this session to let it go on.` }
@@ -86,7 +87,7 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
     const position = queue.indexOf(id) + 1
     const shown = shownFor(progress.stage, position)
     if (shown && shown !== progress.shown) {
-      const content = changeText(progress, shown, position)
+      const content = changeText(progress, shown, position, ticket.attention)
       if (content && !await post(`${progress.since}:${progress.step}`, content, shown === 'queued')) continue
       progress.shown = shown
       progress.step++

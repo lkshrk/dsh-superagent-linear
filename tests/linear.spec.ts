@@ -2984,6 +2984,17 @@ describe('progress', () => {
     expect(w.state.get(PROGRESS_KEYS.tickets)).toEqual({})
   })
 
+  it('asks again when a worker that went on with a default ends its turn without an answer', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    ticket.attention = { question: 'Blue or green?', default: 'Blue' }
+    expect((await w.round(ticket, WORKING)).said).toEqual([])
+    expect((await w.round(ticket, person('answer'))).said).toEqual([['elicitation', 'The worker finished with its default and now waits for your answer: Blue or green?']])
+    expect((await w.round(ticket, person('answer'))).said).toEqual([])
+  })
+
   it('says once that the pull request opened and that CI finished on each head, holds both behind a question, and keeps a finished turn finished', async () => {
     const w = progressing({ threads: { 'github:41': { url: URL }, 'github:7': { url: 'https://github.com/acme/widgets/pull/7' } } })
     await w.round()
@@ -3065,12 +3076,16 @@ describe('replies', () => {
     expect(inputs[0]!.id).toBe(inputs[1]!.id)
     expect(String(inputs[0]!.id)).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
   })
-  it('sends a question as an elicitation, and the notice of a pull request\'s end as a response', async () => {
-    const types: string[] = []
-    const stub = linear({ agentActivityCreate: variables => { types.push((variables.input as { content: { type: string } }).content.type); return { agentActivityCreate: { success: true } } } })
-    await sendLinear(stub.client, { ...message('reply'), question: true })
+  it('asks for input only when the work waits for the answer, and keeps the turn open when it goes on', async () => {
+    const sent: unknown[] = []
+    const stub = linear({ agentActivityCreate: variables => {
+      const { content, signal: mark } = variables.input as { content: { type: string }; signal?: string }
+      sent.push([content.type, mark]); return { agentActivityCreate: { success: true } }
+    } })
+    await sendLinear(stub.client, { ...message('reply'), question: 'waits' })
+    await sendLinear(stub.client, { ...message('reply'), question: 'continues' })
     await sendLinear(stub.client, message('notice'))
-    expect(types).toEqual(['elicitation', 'response'])
+    expect(sent).toEqual([['elicitation', undefined], ['response', 'continue'], ['response', undefined]])
   })
   it('counts a create Linear stored before failing as sent, retries any other failure, and drops a deleted session', async () => {
     let stored = false

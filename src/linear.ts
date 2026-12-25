@@ -244,7 +244,8 @@ export async function sendLinear(client: LinearClient, message: OutboundMessage)
   const { session } = message.channel.address
   if (!session) throw new Error('Missing Linear session')
   try {
-    await client.activity(session, stableUuid(`message:${message.id}`), { type: message.question ? 'elicitation' : CONTENT[message.kind], body: message.text })
+    await client.activity(session, stableUuid(`message:${message.id}`), { type: message.question === 'waits' ? 'elicitation' : CONTENT[message.kind], body: message.text },
+      false, undefined, message.question === 'continues')
     return 'sent'
   } catch (error) {
     if (error instanceof LinearError && error.gone) return 'gone'
