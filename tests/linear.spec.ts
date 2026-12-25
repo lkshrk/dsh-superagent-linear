@@ -33,7 +33,7 @@ const prompt = (id: string, at: string, fields: Partial<Prompt> = {}): Prompt =>
   user: { id: OWNER, name: 'Owner' }, agentSession: { id: 's1', issue: issue() }, ...fields })
 
 /** A stand-in Linear: the token endpoint and GraphQL by the operation each request names. */
-function linear(handlers: Record<string, (variables: Record<string, unknown>) => unknown> = {}) {
+function linear(handlers: Record<string, (variables: Record<string, unknown>, query: string) => unknown> = {}) {
   const calls: { url: string; init: RequestInit; query?: string; variables?: Record<string, unknown> }[] = []
   let token = 0, limited = 0, down = false
   const valid = new Set<string>()
@@ -59,7 +59,7 @@ function linear(handlers: Record<string, (variables: Record<string, unknown>) =>
     if (query.includes('EpicCheck') && !operation) return Response.json({ data: { issue: { children: page([]) } } })
     if (query.includes('teams(') && operation === 'teams(') return Response.json({ errors: [{ message: 'Internal error' }] })
     if (!operation) return Response.json({ errors: [{ message: `unexpected ${query.slice(0, 40)}` }] })
-    try { return Response.json({ data: handlers[operation]!(variables) }) }
+    try { return Response.json({ data: handlers[operation]!(variables, query) }) }
     catch (error) { return Response.json({ errors: [{ message: String((error as Error).message), extensions: { code: (error as { code?: string }).code } }] }) }
   })
   const client = new LinearClient(() => config(), { tokenUrl: 'https://linear.test/oauth/token', apiUrl: 'https://linear.test/graphql' }, fetcher as typeof fetch)
@@ -1407,13 +1407,16 @@ describe('chain', () => {
       IssueContext: variables => {
         failing('IssueContext')
         const id = String(variables.id), epic = epics.get(id), kid = kids.get(id)
-        if (epic) return { issue: { parent: null, children: { nodes: kidsOf(id).map(k => ({ identifier: k.identifier, title: 'Part', state: { type: k.state } })), pageInfo: { hasNextPage: false } } } }
+        if (epic) return { issue: { parent: null, children: { nodes: kidsOf(id).map(k => ({ identifier: k.identifier, title: 'Part', state: { type: k.state } })), pageInfo: { hasNextPage: epic.more } } } }
         const parent = kid && epics.get(kid.epic)
         return { issue: { parent: parent ? { id: parent.id, identifier: parent.identifier, title: 'The epic', url: `https://linear.app/x/issue/${parent.identifier}`, description: parent.description ?? 'Epic text.',
           ...parent.creator ? { creator: parent.creator } : {} } : null,
           children: { nodes: [], pageInfo: { hasNextPage: false } } } }
       },
-      EpicCheck: variables => ({ issue: { children: page(kidsOf(String(variables.id)).map(kid => ({ state: { type: kid.state } }))) } }),
+      EpicCheck: (variables, query) => {
+        const all = kidsOf(String(variables.id)), first = Number(/children\(first: (\d+)\)/.exec(query)![1])
+        return { issue: { children: { nodes: all.slice(0, first).map(kid => ({ state: { type: kid.state } })), pageInfo: { hasNextPage: all.length > first || !!epics.get(String(variables.id))?.more } } } }
+      },
       ChainRead: variables => {
         failing('ChainRead')
         const epic = epics.get(String(variables.id))!
@@ -2206,6 +2209,109 @@ describe('chain', () => {
     await closedKids.round()
     expect(closedKids.received.map(trigger => trigger.meta.kind)).toEqual(['prompt'])
     expect(closedKids.stub.calls.filter(call => call.query?.includes('EpicCheck'))).toHaveLength(0)
+  })
+
+  describe('long after the last session or prompt', () => {
+    const HOUR = 3600_000
+    beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'], now: Date.parse(T0) + HOUR }) })
+    afterEach(() => { vi.useRealTimers() })
+    /** Runs rounds with the source's own hourly pruning until every marker written before is past the horizon. */
+    async function ageOut(w: ReturnType<typeof world>) {
+      for (const pass of [2 * HOUR, 2 * HOUR, CLOSE_HORIZON_MS + HOUR, 2 * HOUR, 2 * HOUR]) { vi.setSystemTime(Date.now() + pass); await w.round() }
+    }
+    const work = (w: ReturnType<typeof world>) => w.received.filter(trigger => trigger.meta.issue === 'epic-1')
+
+    it('never starts work from the session that started a finished chain', async () => {
+      const w = world()
+      w.epic(); w.kid(2)
+      w.delegate('es1')
+      w.state.set('linear-chain-run:old', 'epic-0')
+      await w.round()
+      w.close(2)
+      await w.round()
+      expect(w.completed).toEqual(['epic-1'])
+      await ageOut(w)
+      expect(w.state.has('linear-chain-run:old')).toBe(false)
+      expect(work(w)).toEqual([])
+    })
+    it('never starts work from a prompt a chain answered', async () => {
+      const w = world()
+      w.epic(); w.kid(2)
+      w.prompt('p1', 'epic-1', { content: { body: 'start' } })
+      await w.round()
+      expect(w.record()).toMatchObject({ run: 'p1' })
+      w.close(2)
+      await w.round()
+      await ageOut(w)
+      expect(work(w)).toEqual([])
+    })
+    it('never starts work from an answered session or prompt that was unreadable meanwhile', async () => {
+      for (const kind of ['sessions', 'prompts'] as const) {
+        const w = world()
+        w.epic(); w.kid(2)
+        if (kind === 'sessions') w.delegate('es1')
+        else w.prompt('p1', 'epic-1', { content: { body: 'start' } })
+        await w.round()
+        w.close(2)
+        await w.round()
+        const items: unknown[] = w[kind], [answered] = items
+        items[0] = { createdAt: (answered as { createdAt: string }).createdAt }
+        await ageOut(w)
+        items[0] = answered
+        await w.round()
+        expect(work(w)).toEqual([])
+      }
+    })
+  })
+
+  it('does not pass an answered stop on to the ticket the Issue gets later, nor start a chain from a prompt a ticket took in', async () => {
+    const w = world()
+    w.epic(); w.kid(2)
+    w.delegate('es1')
+    await w.round()
+    w.prompt('p1', 'epic-1', { signal: 'stop', content: { body: '' } })
+    await w.round()
+    expect(w.record()).toMatchObject({ status: 'stopped' })
+    w.close(2)
+    const origin = sessionTrigger(chainSession('es2', w.epics.get('epic-1')!, T0), VIEWER)!
+    await w.ctx.receive({ ...origin, human: true })
+    w.tickets.push({ id: 't-own', origin: { triggerId: origin.id, triggerIds: [origin.id] } })
+    await w.round()
+    expect(w.received.filter(trigger => trigger.meta.kind === 'prompt')).toEqual([])
+    w.prompt('p2', 'epic-1', { content: { body: 'start' } })
+    await w.round()
+    expect(w.received.filter(trigger => trigger.meta.kind === 'prompt').map(trigger => trigger.id)).toEqual(['linear:prompt:p2'])
+    w.tickets.at(-1)!.ended = { at: new Date().toISOString() }
+    w.kid(3)
+    await w.round()
+    expect(w.record()).toMatchObject({ run: 'es1', status: 'stopped' })
+    expect(w.startedKids()).toEqual(['WEB-2'])
+  })
+
+  it('counts sub-issues past the first page as open, and reads more than the first', async () => {
+    const w = world()
+    w.epic().more = true
+    w.kid(2, { state: 'completed' })
+    w.delegate('es1')
+    await w.round()
+    expect(w.received).toEqual([])
+    expect(w.record()).toMatchObject({ run: 'es1' })
+    const later = world()
+    later.epic(); later.kid(2, { state: 'completed' }); later.kid(3)
+    later.prompt('p1', 'epic-1', { content: { body: 'thanks' } })
+    await later.round()
+    expect(later.received).toEqual([])
+    const check = later.stub.calls.find(call => call.query?.includes('EpicCheck'))
+    expect(check?.query).toContain('children(first: 30)')
+  })
+
+  it('leaves an Issue with open sub-issues that it never saw alone when someone delegates it', async () => {
+    const w = world()
+    w.epic(); w.kid(2)
+    w.redelegate('h1')
+    await w.round()
+    expect(w.historyReads).toEqual([])
+    expect(w.record()).toBeUndefined()
   })
 
   it('starts the chain of an Issue delegated with Linear\'s own thread comment, and asks for "start" when its sub-issues are unreadable', async () => {
