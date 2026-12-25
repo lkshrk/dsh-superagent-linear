@@ -23,7 +23,7 @@ function shownFor(stage: TicketStage | undefined, position: number): Shown | und
 function changeText(progress: Progress, shown: Shown, position: number, attention: Ticket['attention']): ActivityContent | undefined {
   if (shown === 'queued') return { type: 'thought', body: `Queued, position ${position}.` }
   if (shown === 'working') return { type: 'thought', body: progress.started ? 'Working again.' : 'Started.' }
-  if (shown === 'asking' && attention?.default) return { type: 'elicitation', body: `The worker finished with its default and now waits for your answer: ${attention.question}` }
+  if (shown === 'asking' && attention?.default) return { type: 'elicitation', body: `The worker finished with its default and now waits for your answer: ${attention.question}\n\nIts default: ${attention.default}` }
   if (shown !== 'stuck') return undefined
   const state = progress.stage?.stage === 'person' && progress.stage.action === 'failed' ? 'has failed' : 'is blocked'
   return { type: 'error', body: `The worker ${state} and waits for a person. Write in this session to let it go on.` }
@@ -40,11 +40,11 @@ function finishedChecks(ctx: SourceContext, thread: string): Checks | undefined 
 }
 const openPulls = (ticket: Ticket) => (ticket.follows ?? []).filter(follow => follow.own && !follow.closed).map(follow => follow.thread)
 
-/** Takes a ticket from before the first round as shown, so an update does not announce old news. */
-function alreadyShown(ctx: SourceContext, ticket: Ticket, since: string): Progress {
+/** Takes a ticket from before the first round as shown at its `stage`, so an update does not announce old news. */
+function alreadyShown(ctx: SourceContext, ticket: Ticket, since: string, stage: TicketStage | undefined, position: number): Progress {
   const pulls = openPulls(ticket)
   const checks = pulls.flatMap(thread => { const done = finishedChecks(ctx, thread); return done ? [[thread, done.head] as const] : [] })
-  return { since, step: 0, shown: 'working', started: true, pulls, checks: Object.fromEntries(checks) }
+  return { since, step: 0, ...stage ? { stage } : {}, shown: shownFor(stage, position) ?? 'working', started: true, pulls, checks: Object.fromEntries(checks) }
 }
 
 export async function showProgress(ctx: SourceContext, client: LinearClient, round: Round, signal: AbortSignal): Promise<void> {
@@ -56,10 +56,8 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
   }
   const all = structuredClone(ctx.state.get<Record<string, Progress>>(PROGRESS_KEYS.tickets) ?? {})
   let cursor = ctx.state.get<TicketCursor>(PROGRESS_KEYS.cursor)
-  if (!cursor) {
-    cursor = { at: now, id: '' }
-    for (const ticket of ctx.tickets.open()) if (originOf(ticket)) all[ticket.id] = alreadyShown(ctx, ticket, now)
-  }
+  const first = !cursor
+  cursor ??= { at: '', id: '' }
   for (let more = true; more;) {
     const { items, next } = ctx.tickets.changed(cursor, PAGE)
     for (const { ticket, stage } of items) {
@@ -69,11 +67,14 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
     cursor = next
     more = items.length === PAGE
   }
+  const queue = ctx.tickets.queue?.() ?? []
+  if (first) {
+    for (const ticket of ctx.tickets.open()) if (originOf(ticket)) all[ticket.id] = alreadyShown(ctx, ticket, now, all[ticket.id]?.stage, queue.indexOf(ticket.id) + 1)
+  }
   const save = () => { ctx.state.set(PROGRESS_KEYS.tickets, structuredClone(all)) }
   save()
   ctx.state.set(PROGRESS_KEYS.cursor, cursor)
 
-  const queue = ctx.tickets.queue?.() ?? []
   for (const [id, progress] of Object.entries(all)) {
     if (signal.aborted) return
     const ticket = ctx.tickets.get(id)
@@ -81,21 +82,21 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
     if (!ticket || ticket.ended || !origin) { delete all[id]; save(); continue }
     const session = String(origin.meta.session)
     const post = async (seed: string, content: ActivityContent, ephemeral = false): Promise<boolean> =>
-      await attempt(ctx, round, id, 'progress', `showing progress in session ${session}`,
+      await attempt(ctx, round, id, `progress:${seed}`, `showing progress in session ${session}`,
         () => client.activity(session, stableUuid(`progress:${id}:${seed}`), content, ephemeral, signal))
 
     const position = queue.indexOf(id) + 1
     const shown = shownFor(progress.stage, position)
     if (shown && shown !== progress.shown) {
       const content = changeText(progress, shown, position, ticket.attention)
-      if (content && !await post(`${progress.since}:${progress.step}`, content, shown === 'queued')) continue
+      if (content && !await post(`${progress.since}:${progress.step}:${shown}`, content, shown === 'queued')) continue
       progress.shown = shown
       progress.step++
       if (shown !== 'queued') progress.started = true
       save()
     }
     // Linear takes a session's state from its last activity: news must not cover a question, nor reopen a finished turn.
-    if (progress.shown === 'asking' || progress.shown === 'stuck') continue
+    if (!progress.stage || progress.shown === 'asking' || progress.shown === 'stuck') continue
     const type = progress.shown === 'review' ? 'response' : 'thought'
     for (const thread of openPulls(ticket)) {
       const url = ctx.threads.get(thread)?.meta.url

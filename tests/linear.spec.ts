@@ -3171,7 +3171,7 @@ describe('progress', () => {
     await w.round(ticket, WORKING)
     ticket.attention = { question: 'Blue or green?', default: 'Blue' }
     expect((await w.round(ticket, WORKING)).said).toEqual([])
-    expect((await w.round(ticket, person('answer'))).said).toEqual([['elicitation', 'The worker finished with its default and now waits for your answer: Blue or green?']])
+    expect((await w.round(ticket, person('answer'))).said).toEqual([['elicitation', 'The worker finished with its default and now waits for your answer: Blue or green?\n\nIts default: Blue']])
     expect((await w.round(ticket, person('answer'))).said).toEqual([])
   })
 
@@ -3213,6 +3213,42 @@ describe('progress', () => {
     expect([failed.said, failed.round.followFailed]).toEqual([[], 1])
     const again = await w.round()
     expect([again.said, again.round.followFailed]).toEqual([[['thought', 'Started.']], 0])
+  })
+
+  it.each(['answer', 'blocked'])('takes a stage of before its first round (%s) as shown, and lets no news cover it', async action => {
+    const before: Ticket = { id: 't0', origin: { triggerId: sessionTrigger(session('s1', T0), VIEWER)!.id, triggerIds: [] } }
+    const w = progressing({ before: [before], threads: { 'github:7': { url: 'https://github.com/o/r/pull/7' } } })
+    const cursors: string[] = []
+    const { changed } = w.ctx.tickets
+    w.ctx.tickets.changed = (after, limit) => { cursors.push(after.at); return changed!(after, limit) }
+    expect((await w.round(before, person(action))).said).toEqual([])
+    expect(cursors).toEqual([''])
+    before.follows = [{ thread: 'github:7', own: true }]
+    expect((await w.round()).said).toEqual([])
+    expect((await w.round(before, WORKING)).said.map(([, body]) => body)).toEqual(['Working again.', expect.stringMatching(/^Opened /)])
+  })
+
+  it('holds news for a ticket whose stage it never read', async () => {
+    const before: Ticket = { id: 't0', origin: { triggerId: sessionTrigger(session('s1', T0), VIEWER)!.id, triggerIds: [] } }
+    const w = progressing({ before: [before], threads: { 'github:7': { url: 'https://github.com/o/r/pull/7' } } })
+    await w.round()
+    before.follows = [{ thread: 'github:7', own: true }]
+    expect((await w.round()).said).toEqual([])
+    expect((await w.round(before, WORKING)).said).toHaveLength(1)
+  })
+
+  it('gives each message its own day of retries', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    w.failures.count = 1
+    await w.round(ticket, WORKING)
+    const failed = [...w.state.keys()].filter(key => key.startsWith('linear-follow-failed:'))
+    expect(failed).toHaveLength(1)
+    w.state.set(failed[0]!, { first: T0, count: 1 })
+    w.failures.count = 1
+    expect((await w.round(ticket, person('blocked'))).round.followFailed).toBe(1)
+    expect((await w.round()).said).toEqual([['error', expect.stringContaining('is blocked')]])
   })
 
   it('reads every changed ticket when one read does not return them all', async () => {
