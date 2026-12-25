@@ -108,7 +108,7 @@ Each polling round runs these steps in order:
 
 1. Read new agent sessions since the session cursor.
 2. Read new prompt activities since the prompt cursor.
-3. Link pull requests and complete merged Issues for tickets that started on Linear.
+3. Link pull requests, complete merged Issues and show the progress of tickets that started on Linear.
 4. At most every 30 seconds: check re-delegated Issues, then the delegate and state of the Issues of those tickets.
 5. Advance active chains.
 
@@ -142,10 +142,14 @@ dsh-superagent's messages go back as activities in the session:
 | Message kind | Activity type |
 | --- | --- |
 | `acknowledgement` | `thought` |
-| `notice` | `thought` |
-| `reply` | `response` |
+| `notice` | `response`; dsh-superagent sends one when a ticket ended with its pull request |
+| `reply` | `response`, or `elicitation` when it asks a person something |
 
 Each activity id derives from the message id, so a retry never posts twice. A message to a session Linear no longer has is dropped.
+
+The Source also shows a ticket's progress in its session: its place in the queue, its start, a blocked or failed worker, its pull request, and the result of that pull request's CI. Each is sent once per change. [Session states](docs/linear-integration.md#session-states) lists the messages and what Linear shows.
+
+Some of this needs fields of a newer dsh-superagent. Without them the rest still works: a question goes out as a `response`, and the queue position or the CI result is left out.
 
 ### Repositories
 
@@ -277,7 +281,7 @@ The Source reports one health entry, `linear`. Its detail lists the round's coun
 | `Repo label names another repository on …` | Correct these Issues' `Repo` label or project, then delegate them again. |
 | `parent and sub-issues unreadable: n` | Context reads failed. The sessions are held; see below. A chain sub-issue whose context read failed is taken in without context. |
 | `sub-issue chains not advanced: n` | A chain or re-delegation read failed. It retries next round. |
-| `pull request links or Issue completions failing: n` | A follow-up failed. It retries each round for up to 24 hours after its first failure, then gives up with a log line. |
+| `pull request links, Issue completions or progress messages failing: n` | A follow-up failed. It retries each round for up to 24 hours after its first failure, then gives up with a log line. |
 | `nobody can start or stop a sub-issue chain: …` | dsh-superagent is older than `e16b265` and has no `admits`. |
 | `n failed polls in a row; last: <error>` | Three rounds failed in a row, or a refused token or rate limit blocks every request. Health is `error`. When held sessions failed the round, the detail ends with `; parent and sub-issues unreadable: n`. |
 

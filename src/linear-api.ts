@@ -113,7 +113,7 @@ export interface Undelegation { id: string; at: string; actor?: { id: string; na
 export interface Delegation { id: string; at: string; person?: { id: string; name?: string | null } }
 /** Items read after a time, oldest first; `next` is set when older items after that time are still unread. */
 export interface Read<T> { items: T[]; unreadable: number; next?: string }
-export interface ActivityContent { type: 'thought' | 'response' | 'error'; body: string }
+export interface ActivityContent { type: 'thought' | 'elicitation' | 'response' | 'error'; body: string }
 
 /** Which error paths a read can take part of its data with; the nodes they name come back null. */
 type PartialOk = (path: unknown[]) => boolean

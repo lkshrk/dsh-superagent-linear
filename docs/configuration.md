@@ -116,7 +116,7 @@ Seconds between polling rounds. A longer interval costs fewer requests and delay
 | Default | `true` |
 | Panel | "Complete the Issue once its pull request merges" (advanced) |
 
-Once the ticket's own pull request merged, move its Issue to the team's first completed state (lowest `position`), unless the Issue is completed or canceled already. A failed update is retried each round for up to 24 hours after its first failure, and counted in health as "pull request links or Issue completions failing". After that the Source gives up and logs it. An Issue Linear no longer has counts as done. Pull requests the ticket only follows do not count.
+Once the ticket's own pull request merged, move its Issue to the team's first completed state (lowest `position`), unless the Issue is completed or canceled already. A failed update is retried each round for up to 24 hours after its first failure, and counted in health as "pull request links, Issue completions or progress messages failing". After that the Source gives up and logs it. An Issue Linear no longer has counts as done. Pull requests the ticket only follows do not count.
 
 Chains complete the epic regardless of this setting, but never its sub-issues. A chain needs each sub-issue closed by this setting, by Linear's GitHub integration or by a person. A sub-issue whose ticket ends while it is still open stops the chain with "ENG-12 ended without being completed". Turning this off with chains in use means closing sub-issues another way.
 

@@ -9,7 +9,8 @@ import { CLOSE_HORIZON_MS, DELEGATION_INTERVAL_MS, DOCUMENTS_LIMIT, FOLLOW_RETRY
 import { apply } from '../src/index.ts'
 import type { Waker } from '../src/webhook.ts'
 import { ADOPT_MS, CHAIN_KEYS, DELEGATION_GRACE_MS, HOLD_MS, REDELEGATION_GIVE_UP_MS, chainTrigger, ownSession, redelegationTrigger, type ChainRecord } from '../src/linear-chain.ts'
-import type { OutboundMessage, SourceContext, Ticket, Trigger } from '../src/types.ts'
+import { PROGRESS_KEYS } from '../src/linear-progress.ts'
+import type { OutboundMessage, SourceContext, Ticket, TicketStage, Trigger } from '../src/types.ts'
 
 const VIEWER = 'app-user', OWNER = 'owner-1', TEAM = 'team-web', OTHER_TEAM = 'team-ops'
 let dir: string
@@ -779,7 +780,7 @@ describe('polling', () => {
     const controller = new AbortController()
     vi.mocked(fresh.ctx.report).mockImplementation(() => { controller.abort() })
     await watchLinear(fresh.ctx, stub.client, controller.signal)
-    expect(vi.mocked(fresh.ctx.report).mock.calls.at(-1)![1].detail).toContain('; pull request links or Issue completions failing: 1')
+    expect(vi.mocked(fresh.ctx.report).mock.calls.at(-1)![1].detail).toContain('; pull request links, Issue completions or progress messages failing: 1')
   })
   it('keeps an ended ticket followed while linking its pull request fails, and drops it once the link is in', async () => {
     let failing = true
@@ -2924,6 +2925,133 @@ describe('chain', () => {
   })
 })
 
+describe('progress', () => {
+  const WORKING: TicketStage = { stage: 'working' }, QUEUED: TicketStage = { stage: 'working', action: 'queued' }
+  const person = (action: string): TicketStage => ({ stage: 'person', action })
+  const URL = 'https://github.com/acme/widgets/pull/41'
+  function progressing(options: { before?: Ticket[]; threads?: Record<string, Record<string, unknown>> } = {}) {
+    const said: { session: string; type: string; body: string; ephemeral?: boolean }[] = []
+    const failures = { count: 0 }
+    const stub = linear({
+      agentSessions: () => ({ agentSessions: page([]) }), agentActivities: () => ({ agentActivities: page([]) }),
+      agentActivityCreate: variables => {
+        if (failures.count) { failures.count--; throw new Error('Internal error') }
+        const input = variables.input as { agentSessionId: string; ephemeral?: boolean; content: { type: string; body: string } }
+        said.push({ session: input.agentSessionId, ...input.content, ...input.ephemeral ? { ephemeral: true } : {} })
+        return { agentActivityCreate: { success: true } }
+      },
+      'agentActivity(id': () => ({ agentActivity: null }), agentSessionUpdate: () => ({ agentSessionUpdate: { success: true } }),
+    })
+    const origin = sessionTrigger(session('s1', T0), VIEWER)!
+    const tickets = options.before ?? []
+    const threads = options.threads ?? {}
+    const h = context({ tickets, threads, triggers: [origin, { ...origin, id: 'feishu:1', source: 'feishu' }] })
+    h.state.set(KEYS.sessions, T0); h.state.set(KEYS.prompts, T0)
+    let changes: { ticket: Ticket; stage: TicketStage }[] = [], queue: string[] = []
+    h.ctx.tickets.open = () => tickets.filter(ticket => !ticket.ended)
+    h.ctx.tickets.changed = (_after, limit) => ({ items: changes.splice(0, limit), next: { at: T0, id: 'x' } })
+    h.ctx.tickets.queue = () => queue
+    return { ...h, said, failures, threads, tickets,
+      ticket(id = 't1', triggerId = origin.id): Ticket { const ticket: Ticket = { id, origin: { triggerId, triggerIds: [triggerId] } }; tickets.push(ticket); return ticket },
+      async round(ticket?: Ticket, stage?: TicketStage, waiting: string[] = []) {
+        if (ticket && stage) changes = [{ ticket, stage }]
+        queue = waiting
+        const before = said.length
+        const round = await pollLinear(h.ctx, stub.client, config(), signal())
+        return { round, said: said.slice(before).map(item => [item.type, item.body]) }
+      } }
+  }
+  const T0 = '2026-11-12T10:00:00.000Z'
+
+  it('says once per change that the ticket is queued, started, stuck and working again, and leaves a question to its own message', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    expect((await w.round(ticket, QUEUED)).said).toEqual([])
+    expect((await w.round(undefined, undefined, ['t0', 't1'])).said).toEqual([['thought', 'Queued, position 2.']])
+    expect(w.said[0]).toMatchObject({ session: 's1', ephemeral: true })
+    expect((await w.round(undefined, undefined, ['t1'])).said).toEqual([])
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Started.']])
+    expect(w.said.at(-1)).not.toHaveProperty('ephemeral')
+    expect((await w.round(ticket, WORKING)).said).toEqual([])
+    expect((await w.round(ticket, { stage: 'idle' })).said).toEqual([])
+    expect((await w.round(ticket, person('answer'))).said).toEqual([])
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.']])
+    expect((await w.round(ticket, person('blocked'))).said).toEqual([['error', 'The worker is blocked and waits for a person. Write in this session to let it go on.']])
+    expect((await w.round()).said).toEqual([])
+    ticket.ended = { at: T0 }
+    expect((await w.round(ticket, { stage: 'ended' })).said).toEqual([])
+    expect(w.state.get(PROGRESS_KEYS.tickets)).toEqual({})
+  })
+
+  it('says once that the pull request opened and that CI finished on each head, holds both behind a question, and keeps a finished turn finished', async () => {
+    const w = progressing({ threads: { 'github:41': { url: URL }, 'github:7': { url: 'https://github.com/acme/widgets/pull/7' } } })
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    ticket.follows = [{ thread: 'github:41', own: true }, { thread: 'github:7', own: false }]
+    const checks = (head: string, running: number, failed = 0, total = 3) => { w.threads['github:41'] = { url: URL, checks: { head, total, failed, running } } }
+    checks('aaaaaaaaaa', 0, 0, 0)
+    expect((await w.round()).said).toEqual([['thought', `Opened [Pull request #41](${URL}).`]])
+    checks('aaaaaaaaaa', 1, 1)
+    expect((await w.round()).said).toEqual([])
+    checks('aaaaaaaaaa', 0, 1)
+    expect((await w.round(ticket, person('answer'))).said).toEqual([])
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.'], ['thought', `CI on [Pull request #41](${URL}) at aaaaaaa failed: 1 of 3 checks.`]])
+    checks('aaaaaaaaaa', 0)
+    expect((await w.round()).said).toEqual([])
+    checks('bbbbbbbbbb', 0)
+    expect((await w.round(ticket, person('review'))).said).toEqual([['response', `CI on [Pull request #41](${URL}) at bbbbbbb passed.`]])
+    expect((await w.round()).said).toEqual([])
+  })
+
+  it('announces nothing old for the tickets open when it first runs, and nothing for a ticket from another Source', async () => {
+    const old: Ticket = { id: 'old', origin: { triggerId: 'linear:session:s1', triggerIds: [] }, follows: [{ thread: 'github:41', own: true }] }
+    const w = progressing({ before: [old], threads: { 'github:41': { url: URL, checks: { head: 'aaaaaaaaaa', total: 1, failed: 0, running: 0 } } } })
+    expect((await w.round()).said).toEqual([])
+    expect((await w.round(old, WORKING)).said).toEqual([])
+    expect((await w.round(old, person('failed'))).said).toEqual([['error', 'The worker has failed and waits for a person. Write in this session to let it go on.']])
+    expect((await w.round(w.ticket('chat', 'feishu:1'), WORKING)).said).toEqual([])
+  })
+
+  it('tries a message Linear did not take again next round, and says so in health', async () => {
+    const w = progressing()
+    await w.round()
+    w.failures.count = 1
+    const failed = await w.round(w.ticket(), WORKING)
+    expect([failed.said, failed.round.followFailed]).toEqual([[], 1])
+    const again = await w.round()
+    expect([again.said, again.round.followFailed]).toEqual([[['thought', 'Started.']], 0])
+  })
+
+  it('reads every changed ticket when one read does not return them all', async () => {
+    const w = progressing()
+    await w.round()
+    const reads: string[] = []
+    const ticket = w.ticket()
+    const filler = Array.from({ length: 500 }, (_, n) => ({ ticket: { id: `f${n}`, origin: { triggerId: 'gone', triggerIds: [] } }, stage: WORKING }))
+    w.ctx.tickets.changed = after => { reads.push(after.id); return reads.length === 1 ? { items: filler, next: { at: T0, id: 'page-2' } } : { items: [{ ticket, stage: WORKING }], next: { at: T0, id: 'end' } } }
+    expect((await w.round()).said).toEqual([['thought', 'Started.']])
+    expect(reads).toEqual(['x', 'page-2'])
+    expect(w.state.get(PROGRESS_KEYS.cursor)).toEqual({ at: T0, id: 'end' })
+  })
+
+  it('shows what it can on a host without the queue, and nothing on one without the stages', async () => {
+    const w = progressing()
+    delete w.ctx.tickets.queue
+    await w.round()
+    const ticket = w.ticket()
+    expect((await w.round(ticket, QUEUED)).said).toEqual([])
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Started.']])
+    const bare = progressing()
+    delete bare.ctx.tickets.changed
+    await bare.round()
+    bare.ticket()
+    expect((await bare.round(undefined, undefined, ['t1'])).said).toEqual([])
+    expect(bare.state.get(PROGRESS_KEYS.cursor)).toBeUndefined()
+  })
+})
+
 describe('replies', () => {
   const message = (kind: OutboundMessage['kind']): OutboundMessage => ({ id: 'reply-1', kind, text: 'Done: see the PR',
     channel: { source: 'linear', thread: 'linear:issue:issue-1', address: { session: 's1', issue: 'issue-1', team: TEAM } } })
@@ -2936,6 +3064,13 @@ describe('replies', () => {
     expect(inputs[0]!.id).toBe(stableUuid('message:reply-1'))
     expect(inputs[0]!.id).toBe(inputs[1]!.id)
     expect(String(inputs[0]!.id)).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  })
+  it('sends a question as an elicitation, and the notice of a pull request\'s end as a response', async () => {
+    const types: string[] = []
+    const stub = linear({ agentActivityCreate: variables => { types.push((variables.input as { content: { type: string } }).content.type); return { agentActivityCreate: { success: true } } } })
+    await sendLinear(stub.client, { ...message('reply'), question: true })
+    await sendLinear(stub.client, message('notice'))
+    expect(types).toEqual(['elicitation', 'response'])
   })
   it('counts a create Linear stored before failing as sent, retries any other failure, and drops a deleted session', async () => {
     let stored = false

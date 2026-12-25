@@ -59,7 +59,7 @@ The credential files are read on every token request.
 
 | Mutation | Input | Used for |
 | --- | --- | --- |
-| `agentActivityCreate` | `id`, `agentSessionId`, `content { type, body }`, `ephemeral` | "Received." (ephemeral `thought`), replies, chain plans and status, errors. |
+| `agentActivityCreate` | `id`, `agentSessionId`, `content { type, body }`, `ephemeral` | "Received." and the queue position (ephemeral `thought`), replies, questions (`elicitation`), progress, chain plans and status, errors. |
 | `agentSessionUpdate` | `addedExternalUrls` | Linking pull requests into the session. |
 | `agentSessionCreateOnIssue` | `issueId` | Opening the app's own session on a sub-issue. |
 | `issueUpdate` | `stateId` | Completing an Issue after a merge or a finished chain. |
@@ -81,9 +81,39 @@ Each activity id is a deterministic UUID in v4 layout, derived from a seed such 
 | Any other error on intake, an activity post or `receive` | The round fails and retries on the next one. A stored backlog stays. |
 | An Issue context error on a new session or `start` prompt | The session or prompt is held for up to 10 minutes, failing the round, then answered with an error activity and dropped. |
 | An Issue context error on a chain sub-issue | The sub-issue is taken in without context. |
-| A pull request link or Issue completion error | Retried each round for up to 24 hours after the first failure, counted in health as "pull request links or Issue completions failing". Then given up with a log line. |
+| A pull request link, Issue completion or progress message error | Retried each round for up to 24 hours after the first failure, counted in health as "pull request links, Issue completions or progress messages failing". Then given up with a log line. |
 | Any error on the team list, an `issues` chunk, or an undelegation history read | Swallowed. The round goes on: teams are reported unverified, the chunk waits for the next check, or the stop is unattributed. |
 | Any error while advancing a chain or checking re-delegation | Counted in health as "sub-issue chains not advanced". The round goes on. |
+
+## Session states
+
+Linear sets a session's state from the last activity in it. The Source never sets it directly.
+
+| State | What it means for a dsh session |
+| --- | --- |
+| `pending` | Nothing answered yet. The Source answers a new session in its next round. |
+| `active` | The last activity was a `thought`: the Issue is queued, or a worker has it. |
+| `awaitingInput` | The last activity was an `elicitation`: the worker asked a question and waits for the answer. |
+| `error` | The last activity was an `error`: the Issue was not taken in, or its worker is blocked or failed and waits for a person. |
+| `complete` | The last activity was a `response`: a result, or an answer to a question. A worker can still go on after an answer. |
+| `stale` | Linear saw no activity for about 30 minutes. A long run without news gets there too, so it does not mean that the worker stopped. The next activity makes the session `active` again. |
+
+The mapping from activity to state follows Linear's description of the activity types; Linear documents no table for it.
+
+`src/linear-progress.ts` adds these activities for a ticket that started on Linear:
+
+| Change | Activity | Needs from dsh-superagent |
+| --- | --- | --- |
+| The ticket waits for a free worker slot | "Queued, position 2.", an ephemeral `thought`. A later change of the position is not sent. | `tickets.changed`, `tickets.queue` |
+| Its worker started | "Started.", a `thought` | `tickets.changed` |
+| Its worker goes on after a question, a blocked, failed or ready report, or the queue | "Working again.", a `thought` | `tickets.changed` |
+| Its worker is blocked or failed, without a question | An `error` that asks the person to write in the session | `tickets.changed` |
+| It opened a pull request | "Opened Pull request #12." with a link | `tickets.changed` |
+| Every check on that pull request's head commit finished | "CI on Pull request #12 at 1a2b3c4 passed.", or how many checks failed; once per commit | `tickets.changed`, `meta.checks` on the pull request's Thread |
+
+- A question or result is dsh-superagent's own message. It marks a question with `question` on the message; without that mark a question goes out as a `response`.
+- While the session waits for a person, news about the pull request is held back, as it would hide the question. After a result it goes out as a `response`, so that the session stays `complete`.
+- Tickets already open when the Source first runs with this get no messages about what happened before.
 
 ## Session handling
 
@@ -185,6 +215,6 @@ Requests the Source makes, by source:
 | `teams` | Every 10 minutes. | about 6 |
 | `ChainRead` | Every 30 seconds per running chain. | about 120 per chain |
 
-New sessions, prompts, re-delegations, replies and chain starts add requests on top.
+New sessions, prompts, re-delegations, replies, chain starts and progress messages add requests on top. Progress is read from dsh-superagent, so only a message costs a request: usually four or five per ticket.
 
 To lower the cost, raise `pollSeconds`. With the webhook configured, deliveries still start a round at once.

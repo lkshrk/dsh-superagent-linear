@@ -1,0 +1,116 @@
+/** Shows a ticket's progress in its Linear session: queued, started, stuck, its pull request and that one's CI, each once per change. */
+import { stableUuid, type ActivityContent, type LinearClient } from './linear-api.ts'
+import { SOURCE, attempt, pullLabel, type Round } from './linear.ts'
+import type { Checks, SourceContext, Ticket, TicketCursor, TicketStage } from './types.ts'
+
+export const PROGRESS_KEYS = { cursor: 'linear-stage-cursor', tickets: 'linear-progress' }
+const PAGE = 500
+
+type Shown = 'queued' | 'working' | 'asking' | 'stuck' | 'review'
+/** `since` and `step` number the activities; `pulls` lists the Threads announced as opened, `checks` the commit whose CI was announced, by Thread. */
+export interface Progress { since: string; step: number; stage?: TicketStage; shown?: Shown; started?: boolean; pulls: string[]; checks: Record<string, string> }
+
+function shownFor(stage: TicketStage | undefined, position: number): Shown | undefined {
+  if (position > 0) return 'queued'
+  if (stage?.stage === 'working' && !stage.action) return 'working'
+  if (stage?.stage !== 'person') return undefined
+  if (stage.action === 'answer') return 'asking'
+  if (stage.action === 'review') return 'review'
+  return stage.action === 'blocked' || stage.action === 'failed' ? 'stuck' : undefined
+}
+
+/** What a change to `shown` says; a question and a result are dsh-superagent's own messages. */
+function changeText(progress: Progress, shown: Shown, position: number): ActivityContent | undefined {
+  if (shown === 'queued') return { type: 'thought', body: `Queued, position ${position}.` }
+  if (shown === 'working') return { type: 'thought', body: progress.started ? 'Working again.' : 'Started.' }
+  if (shown !== 'stuck') return undefined
+  const state = progress.stage?.stage === 'person' && progress.stage.action === 'failed' ? 'has failed' : 'is blocked'
+  return { type: 'error', body: `The worker ${state} and waits for a person. Write in this session to let it go on.` }
+}
+
+const isChecks = (value: unknown): value is Checks => {
+  const checks = value as Partial<Checks> | null | undefined
+  return typeof checks?.head === 'string' && [checks.total, checks.failed, checks.running].every(Number.isInteger)
+}
+/** The CI of a pull request's head once every check finished; nothing while one runs or none has started. */
+function finishedChecks(ctx: SourceContext, thread: string): Checks | undefined {
+  const checks = ctx.threads.get(thread)?.meta.checks
+  return isChecks(checks) && checks.total > 0 && checks.running === 0 ? checks : undefined
+}
+const openPulls = (ticket: Ticket) => (ticket.follows ?? []).filter(follow => follow.own && !follow.closed).map(follow => follow.thread)
+
+/** Takes a ticket from before the first round as shown, so an update does not announce old news. */
+function alreadyShown(ctx: SourceContext, ticket: Ticket, since: string): Progress {
+  const pulls = openPulls(ticket)
+  const checks = pulls.flatMap(thread => { const done = finishedChecks(ctx, thread); return done ? [[thread, done.head] as const] : [] })
+  return { since, step: 0, shown: 'working', started: true, pulls, checks: Object.fromEntries(checks) }
+}
+
+export async function showProgress(ctx: SourceContext, client: LinearClient, round: Round, signal: AbortSignal): Promise<void> {
+  if (!ctx.tickets.changed) return
+  const now = new Date().toISOString()
+  const originOf = (ticket: Ticket) => {
+    const origin = ctx.triggers.get(ticket.origin.triggerId)
+    return origin?.source === SOURCE && origin.meta.session ? origin : undefined
+  }
+  const all = structuredClone(ctx.state.get<Record<string, Progress>>(PROGRESS_KEYS.tickets) ?? {})
+  let cursor = ctx.state.get<TicketCursor>(PROGRESS_KEYS.cursor)
+  if (!cursor) {
+    cursor = { at: now, id: '' }
+    for (const ticket of ctx.tickets.open()) if (originOf(ticket)) all[ticket.id] = alreadyShown(ctx, ticket, now)
+  }
+  for (let more = true; more;) {
+    const { items, next } = ctx.tickets.changed(cursor, PAGE)
+    for (const { ticket, stage } of items) {
+      if (stage.stage === 'ended') delete all[ticket.id]
+      else if (originOf(ticket)) all[ticket.id] = { ...all[ticket.id] ?? { since: now, step: 0, pulls: [], checks: {} }, stage }
+    }
+    cursor = next
+    more = items.length === PAGE
+  }
+  const save = () => { ctx.state.set(PROGRESS_KEYS.tickets, structuredClone(all)) }
+  save()
+  ctx.state.set(PROGRESS_KEYS.cursor, cursor)
+
+  const queue = ctx.tickets.queue?.() ?? []
+  for (const [id, progress] of Object.entries(all)) {
+    if (signal.aborted) return
+    const ticket = ctx.tickets.get(id)
+    const origin = ticket && originOf(ticket)
+    if (!ticket || ticket.ended || !origin) { delete all[id]; save(); continue }
+    const session = String(origin.meta.session)
+    const post = async (seed: string, content: ActivityContent, ephemeral = false): Promise<boolean> =>
+      await attempt(ctx, round, id, 'progress', `showing progress in session ${session}`,
+        () => client.activity(session, stableUuid(`progress:${id}:${seed}`), content, ephemeral, signal))
+
+    const position = queue.indexOf(id) + 1
+    const shown = shownFor(progress.stage, position)
+    if (shown && shown !== progress.shown) {
+      const content = changeText(progress, shown, position)
+      if (content && !await post(`${progress.since}:${progress.step}`, content, shown === 'queued')) continue
+      progress.shown = shown
+      progress.step++
+      if (shown !== 'queued') progress.started = true
+      save()
+    }
+    // Linear takes a session's state from its last activity: news must not cover a question, nor reopen a finished turn.
+    if (progress.shown === 'asking' || progress.shown === 'stuck') continue
+    const type = progress.shown === 'review' ? 'response' : 'thought'
+    for (const thread of openPulls(ticket)) {
+      const url = ctx.threads.get(thread)?.meta.url
+      const label = pullLabel(ctx, ticket, origin, thread)
+      if (typeof url !== 'string' || !url || !label) continue
+      if (!progress.pulls.includes(thread)) {
+        if (!await post(`pull:${thread}`, { type, body: `Opened [${label}](${url}).` })) break
+        progress.pulls.push(thread)
+        save()
+      }
+      const checks = finishedChecks(ctx, thread)
+      if (!checks || progress.checks[thread] === checks.head) continue
+      const result = checks.failed ? `failed: ${checks.failed} of ${checks.total} checks` : 'passed'
+      if (!await post(`checks:${thread}:${checks.head}`, { type, body: `CI on [${label}](${url}) at ${checks.head.slice(0, 7)} ${result}.` })) break
+      progress.checks[thread] = checks.head
+      save()
+    }
+  }
+}

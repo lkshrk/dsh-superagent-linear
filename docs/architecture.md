@@ -35,6 +35,7 @@ The plugin depends on the GitHub Source in two ways. It routes an Issue only to 
 | `src/index.ts` | Plugin entry. Registers the Source kind, starts the polling loop, and registers the webhook route when DSH offers the optional `webServer` service. |
 | `src/linear.ts` | The Source kind: config schema, panel fields, Policy, admission rows, Channel, execution environment. Also the polling round (`pollLinear`), Trigger builders, routing, pull request links and issue-close checks, and the loop (`watchLinear`). |
 | `src/linear-chain.ts` | Chain mode: starting runs, advancing chains, stopping them, answering prompts and mentions on epics, and detecting re-delegation. |
+| `src/linear-progress.ts` | Progress messages in a ticket's session: queued, started, blocked, pull request, CI. |
 | `src/linear-api.ts` | `LinearClient`: token handling, rate-limit hold, GraphQL operations, idempotent activity creation. |
 | `src/webhook.ts` | `handleWebhook` checks a delivery. `Waker` ends the loop's wait early. |
 | `src/types.ts` | The parts of dsh-superagent's Source interface the plugin uses, written out structurally. |
@@ -45,6 +46,7 @@ flowchart TB
   kind[linear.ts<br/>linearKind]
   loop[linear.ts<br/>watchLinear / pollLinear]
   chain[linear-chain.ts]
+  progress[linear-progress.ts]
   client[linear-api.ts<br/>LinearClient]
   hook[webhook.ts<br/>handleWebhook, Waker]
 
@@ -53,8 +55,10 @@ flowchart TB
   index --> hook
   hook -- wake --> loop
   loop --> chain
+  loop --> progress
   loop --> client
   chain --> client
+  progress --> client
   kind -- channel.send --> client
 ```
 
@@ -98,6 +102,7 @@ sequenceDiagram
     P->>H: receive(prompt Trigger), unless an epic answers it
   end
   P->>L: agentSessionUpdate (pull request links), issueUpdate (complete)
+  P->>L: agentActivityCreate (progress, once per change)
   P->>L: DelegatedIssues, issues (delegate, state), every 30 s
   P->>H: receive(undelegation stop), issueClosed
   P->>L: ChainRead per active epic, every 30 s
@@ -186,11 +191,13 @@ All keys live in the Source context's state store.
 | `linear-sessions-cursor`, `linear-prompts-cursor` | Intake cursors. |
 | `linear-seen:<session or prompt>` | The session was answered, or the misrouted, unmapped or mislabelled session or prompt was refused. |
 | `linear-sessions-backlog`, `linear-prompts-backlog` | Where a read cut at the page limit continues. |
-| `linear-follow-failed:<ticket>:<what>` | First failure time and count of a pull request link or Issue completion. |
+| `linear-follow-failed:<ticket>:<what>` | First failure time and count of a pull request link, Issue completion or progress message. |
 | `linear-pruned` | The last pruning. |
 | `linear-linked:<session>:<url>` | The pull request link was added. |
 | `linear-completed:<ticket>` | The Issue was completed after a merge. |
 | `linear-followed-tickets` | Tickets whose pull requests are followed. |
+| `linear-stage-cursor` | Up to where ticket changes were read. |
+| `linear-progress` | Per open ticket, its stage, what its session shows, and the pull requests and commits already announced. |
 | `linear-delegation`, `linear-delegation-checked` | Delegate state per ticket and the last check time. |
 | `linear-closing-tickets` | Tickets whose Issue is watched for a close. |
 | `linear-chain:<epic>`, `linear-chains` | Chain records and the active list. |
@@ -214,4 +221,5 @@ The kind uses these parts of dsh-superagent's Source interface:
 - `environment`: the variables listed in [Configuration](configuration.md#execution-environment).
 - `accountFields`: the three file paths. Only the panel and the plugin configuration may change them.
 - `admits`: optional, from dsh-superagent `e16b265`. Whether the Policy lists a person; it gates starting and stopping chains. Without it nobody can.
+- `tickets.changed`, `tickets.queue`, `meta.checks` on a pull request's Thread, and `question` on a message: optional. See [Session states](linear-integration.md#session-states).
 - `tickets.issueClosed`: optional. On a host without it, the Source does not watch Issues for closes.

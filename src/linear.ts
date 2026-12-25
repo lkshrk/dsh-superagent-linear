@@ -1,9 +1,10 @@
 /** The Linear Source: a Linear agent app's sessions on the listed teams become Triggers, and replies go back as agent activities. */
 import { z } from 'zod'
 import { LinearClient, LinearError, READ_PAGES, stableUuid, type ActivityContent, type IssueContext, type IssueStatus, type Prompt, type Read, type Session, type Undelegation } from './linear-api.ts'
-import type { OutboundMessage, SourceContext, SourceKind, Trigger } from './types.ts'
+import type { OutboundMessage, SourceContext, SourceKind, Ticket, Trigger } from './types.ts'
 import { Waker } from './webhook.ts'
 import { CHAIN_KEYS, advanceChains, epicMention, epicPrompt, followDelegations, holdUnreadable, isEpic, mayControl, ownSession, refuseDelegation, releaseHold, startChain, unreadableText, watch } from './linear-chain.ts'
+import { showProgress } from './linear-progress.ts'
 
 export const SOURCE = 'linear'
 export const HEALTH = 'linear'
@@ -237,13 +238,13 @@ export function withMode(trigger: Trigger, context: IssueContext | undefined): T
   return { ...trigger, text: `${SPLIT_LINE}\n${trigger.text}`, meta: { ...trigger.meta, mode: 'split', epic: trigger.meta.issue } }
 }
 
-const CONTENT: Record<OutboundMessage['kind'], ActivityContent['type']> = { acknowledgement: 'thought', reply: 'response', notice: 'thought' }
+const CONTENT: Record<OutboundMessage['kind'], ActivityContent['type']> = { acknowledgement: 'thought', reply: 'response', notice: 'response' }
 /** Sends a message as an activity in its session, once per message id. */
 export async function sendLinear(client: LinearClient, message: OutboundMessage): Promise<'sent' | 'gone'> {
   const { session } = message.channel.address
   if (!session) throw new Error('Missing Linear session')
   try {
-    await client.activity(session, stableUuid(`message:${message.id}`), { type: CONTENT[message.kind], body: message.text })
+    await client.activity(session, stableUuid(`message:${message.id}`), { type: message.question ? 'elicitation' : CONTENT[message.kind], body: message.text })
     return 'sent'
   } catch (error) {
     if (error instanceof LinearError && error.gone) return 'gone'
@@ -459,6 +460,7 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
   if (!failed) moveCursor(ctx, KEYS.prompts, KEYS.promptsBacklog, promptsSince, prompts, promptsBacklog)
 
   await followTickets(ctx, client, config, round, signal)
+  await showProgress(ctx, client, round, signal)
   await followIssues(ctx, client, config, viewer, round, signal, !sessionsFailed && !ctx.state.get(KEYS.sessionsBacklog))
   await advanceChains(ctx, client, config, viewer, round, signal)
   prune(ctx)
@@ -532,6 +534,13 @@ export function pullOf(thread: string, primary: string): { repository: string; n
   return match ? { repository: match[1] ?? primary, number: match[2]! } : undefined
 }
 
+/** How a ticket's session names the pull request of a GitHub Thread: in full when it is in another repository than the ticket's. */
+export function pullLabel(ctx: SourceContext, ticket: Ticket, origin: Trigger, thread: string): string | undefined {
+  const pull = pullOf(thread, ctx.deployment.repository)
+  const own = ticket.execution?.repository ?? repositoryMeta(origin) ?? ctx.deployment.repository
+  return pull && (sameName(pull.repository, own) ? `Pull request #${pull.number}` : `Pull request ${pull.repository}#${pull.number}`)
+}
+
 /**
  * Links each pull request a ticket that started on Linear follows into its session, and completes the Issue once the ticket's own
  * pull request merged. An ended ticket gets one last look, then is dropped, unless completing its Issue still has to be retried.
@@ -545,14 +554,12 @@ async function followTickets(ctx: SourceContext, client: LinearClient, config: L
     const origin = ticket && ctx.triggers.get(ticket.origin.triggerId)
     if (!ticket || !origin) { followed.delete(id); continue }
     const session = String(origin.meta.session ?? ''), issue = String(origin.meta.issue ?? '')
-    const own = ticket.execution?.repository ?? repositoryMeta(origin) ?? ctx.deployment.repository
     let pending = false
     for (const follow of ticket.follows ?? []) {
-      const pull = pullOf(follow.thread, ctx.deployment.repository)
-      if (!pull) continue
+      const label = pullLabel(ctx, ticket, origin, follow.thread)
+      if (!label) continue
       const url = ctx.threads.get(follow.thread)?.meta.url
       if (typeof url === 'string' && url && !ctx.state.get(KEYS.linked(session, url))) {
-        const label = sameName(pull.repository, own) ? `Pull request #${pull.number}` : `Pull request ${pull.repository}#${pull.number}`
         if (await attempt(ctx, round, id, `link:${url}`, `linking ${url} into session ${session}`, () => client.addLinks(session, [{ label, url }], signal))) {
           ctx.state.set(KEYS.linked(session, url), true)
         } else pending = true
@@ -570,7 +577,7 @@ async function followTickets(ctx: SourceContext, client: LinearClient, config: L
 /** How long a ticket's follow-up keeps being retried after its first failure. */
 export const FOLLOW_RETRY_MS = 24 * 3600_000
 /** Runs a ticket's follow-up; true once it is done, or settled: its session or Issue is gone, or it failed for a day and was given up. */
-async function attempt(ctx: SourceContext, round: Round, ticket: string, what: string, label: string, work: () => Promise<unknown>): Promise<boolean> {
+export async function attempt(ctx: SourceContext, round: Round, ticket: string, what: string, label: string, work: () => Promise<unknown>): Promise<boolean> {
   const key = KEYS.followFailed(ticket, what)
   try {
     await work()
@@ -690,7 +697,7 @@ export async function watchLinear(ctx: SourceContext, client: LinearClient, sign
         const contextFailed = round.contextFailed ? `; parent and sub-issues unreadable: ${round.contextFailed}` : ''
         const chainFailed = round.chainFailed ? `; sub-issue chains not advanced: ${round.chainFailed}` : ''
         const policy = round.noPolicyAccessor ? '; nobody can start or stop a sub-issue chain: this dsh-superagent version cannot check the Linear policy' : ''
-        const followFailed = round.followFailed ? `; pull request links or Issue completions failing: ${round.followFailed}` : ''
+        const followFailed = round.followFailed ? `; pull request links, Issue completions or progress messages failing: ${round.followFailed}` : ''
         report({ state: round.skipped.length || round.unknown.length ? 'error' : 'ready', at,
           detail: `${round.sessions} sessions, ${round.prompts} prompts, ${round.unreadable} unreadable${contextFailed}${chainFailed}${followFailed}${policy}${skipped}${misrouted}${unmapped}${mislabelled}${unknown}` })
       } catch (error) {
