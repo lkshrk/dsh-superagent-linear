@@ -87,7 +87,7 @@ const IssueContextSchema = z.looseObject({
     pageInfo: z.looseObject({ hasNextPage: z.boolean() }) }),
 })
 export type IssueContext = z.infer<typeof IssueContextSchema>
-const EPIC_CHECK = 'query EpicCheck($id: String!) { issue(id: $id) { children(first: 1) { nodes { id } } } }'
+const EPIC_CHECK = 'query EpicCheck($id: String!) { issue(id: $id) { children(first: 30) { nodes { state { type } } pageInfo { hasNextPage } } } }'
 const CHAIN_READ = `query ChainRead($id: String!) { issue(id: $id) { id identifier state { type } delegate { id }
   children(first: 30) { nodes { id identifier title state { type } assignee { id } subIssueSortOrder
     inverseRelations(first: 20) { nodes { type issue { id identifier state { type } parent { id } } } pageInfo { hasNextPage } } }
@@ -96,6 +96,8 @@ const CHAIN_CHILD = `query ChainChild($id: String!) { issue(id: $id) { ${ISSUE_F
 const CHAIN_SESSION = `mutation ChainSession($issueId: String!) { agentSessionCreateOnIssue(input: { issueId: $issueId }) {
   success agentSession { id url createdAt } } }`
 const State = z.looseObject({ type: z.string() }).nullish()
+const SubIssuesSchema = z.looseObject({ nodes: z.array(z.looseObject({ state: State })), pageInfo: z.looseObject({ hasNextPage: z.boolean() }) })
+export type SubIssues = z.infer<typeof SubIssuesSchema>
 const ChainSchema = z.looseObject({ id: z.string(), identifier: z.string(), state: State, delegate: z.looseObject({ id: z.string() }).nullish(),
   children: z.looseObject({ nodes: z.array(z.looseObject({ id: z.string(), identifier: z.string(), title: z.string(), state: State,
     assignee: z.looseObject({ id: z.string() }).nullish(), subIssueSortOrder: z.number().nullish(), inverseRelations: z.looseObject({ nodes: z.array(z.looseObject({ type: z.string(),
@@ -316,10 +318,9 @@ export class LinearClient {
   async issueContext(issue: string, signal?: AbortSignal): Promise<IssueContext> {
     return z.object({ issue: IssueContextSchema }).parse(await this.request(ISSUE_CONTEXT, { id: issue }, signal, anyNested)).issue
   }
-  /** Whether the issue has at least one sub-issue. */
-  async hasChildren(issue: string, signal?: AbortSignal): Promise<boolean> {
-    return z.object({ issue: z.object({ children: z.object({ nodes: z.array(z.unknown()) }) }) })
-      .parse(await this.request(EPIC_CHECK, { id: issue }, signal)).issue.children.nodes.length > 0
+  /** The states of the issue's first 30 sub-issues, and whether there are more. */
+  async subIssues(issue: string, signal?: AbortSignal): Promise<SubIssues> {
+    return z.object({ issue: z.object({ children: SubIssuesSchema }) }).parse(await this.request(EPIC_CHECK, { id: issue }, signal)).issue.children
   }
   /** An epic's delegate and state, and its sub-issues with their states, order and blockers. */
   async chainRead(epic: string, signal?: AbortSignal): Promise<Chain> {

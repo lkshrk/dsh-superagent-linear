@@ -44,7 +44,7 @@ The credential files are read on every token request.
 | `agentActivities` filtered by `type: prompt`, `createdAt > cursor` | body, `signal`, user, session and Issue | New prompts. 25 per page, up to 10 pages. | Every round. |
 | `agentActivity(id)` | `id` | Checking whether a failed create was stored. | After a failed activity create. |
 | `IssueContext` | parent with its creator, first 30 sub-issues with state; partial answers accepted | The context header and epic detection. | Once per new session Trigger, per started sub-issue, per re-delegation candidate, and per non-stop prompt on a delegated Issue without a running chain or open ticket. |
-| `EpicCheck` | first sub-issue | Whether a prompt's Issue has sub-issues. | Per prompt that may be on an epic. |
+| `EpicCheck` | states of the first 30 sub-issues | Whether a prompt's Issue has open sub-issues. | Per prompt on an Issue without an open ticket or active chain, unless `IssueContext` was read for it. |
 | `issues` filtered by `id in` | delegate, state, `completedAt`, `canceledAt` | Undelegation and closed Issues. 50 Issues per request. | At most every 30 seconds, while tickets that started on Linear are open or their Issues are watched for a close. |
 | `issue.history` (`fromDelegate`, `toDelegate`) | last 50 entries | Who removed the delegation. | Per detected undelegation. |
 | `DelegatedIssues` filtered by `delegate`, `updatedAt` | `id`, 50 per page | Re-delegated Issues. | At most every 30 seconds. |
@@ -95,7 +95,7 @@ A session's `creator` decides whose Trigger it is. A session the app created, or
 | Started without a person's comment | `ENG-12: Title`, then the Issue description. |
 | Prompt on an Issue with an open ticket | The prompt body. A stop prompt starts with "Stop requested in Linear." |
 | Prompt on an Issue without an open ticket | The prompt body, then `(ENG-12: Title)`, then the Issue description. A stop prompt is as above. |
-| Re-delegation of an Issue without sub-issues | `ENG-12: Title`, then the Issue description. |
+| Re-delegation of an Issue without open sub-issues | `ENG-12: Title`, then the Issue description. |
 | Chain sub-issue | `ENG-12: Title`, then the sub-issue's description. |
 
 Only a comment a person wrote counts. Linear opens a delegated session's thread with a comment of its own ("This thread is for an agent session with …"). That comment, and any comment with a `botActor`, without a `user`, or from an app user (`user.app`) or the app itself, is ignored.
@@ -148,7 +148,7 @@ Only `meta.issueUrl` and `DSH_SUPERAGENT_LINEAR_ISSUE_URL` are always the Issue'
 
 - Delegating an Issue to the app opens a session. Linear opens a new session only on the first delegation and reuses it afterwards. The Source therefore finds later delegations through `DelegatedIssues` and the Issue's history.
 - A re-delegation starts work only when the newest delegation since the last check came from a person: not an app, not an automation (`botActor`), and not the app itself. That person must also be on the Linear Source's allowed list; anyone else gets the refusal in the epic's known session.
-- A re-delegated Issue without sub-issues waits 60 seconds (`linear-redelegations`), then gets a new app session (`agentSessionCreateOnIssue`) and a `linear:delegation:<history id>` Trigger, unless a session the Source saw on the Issue arrived since the delegation, or the Issue routes to no served repository or is no longer delegated to the app. A person not on the allowed list starts nothing and gets the refusal in the Issue's known session, if any. While an earlier ticket of the Issue is open, the start waits for it to end. A start that keeps failing or waiting is dropped 24 hours after the delegation, with a log line.
+- A re-delegated Issue without open sub-issues waits 60 seconds (`linear-redelegations`), then gets a new app session (`agentSessionCreateOnIssue`) and a `linear:delegation:<history id>` Trigger, unless a session the Source saw on the Issue arrived since the delegation, or the Issue routes to no served repository or is no longer delegated to the app. A person not on the allowed list starts nothing and gets the refusal in the Issue's known session, if any. While an earlier ticket of the Issue is open, the start waits for it to end. A start that keeps failing or waiting is dropped 24 hours after the delegation, with a log line.
 - The undelegation check compares the `delegate` of each Issue with an open ticket that started on Linear with the app user. The stop is attributed to the person in the history entry whose `fromDelegate` is the app, when one exists since the ticket started.
 
 ## Webhook

@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { LinearClient, LinearError, READ_PAGES, stableUuid, type ActivityContent, type IssueContext, type IssueStatus, type Prompt, type Read, type Session, type Undelegation } from './linear-api.ts'
 import type { OutboundMessage, SourceContext, SourceKind, Trigger } from './types.ts'
 import { Waker } from './webhook.ts'
-import { CHAIN_KEYS, advanceChains, epicMention, epicPrompt, followDelegations, holdUnreadable, mayControl, ownSession, refuseDelegation, releaseHold, startChain, unreadableText, watch } from './linear-chain.ts'
+import { CHAIN_KEYS, advanceChains, epicMention, epicPrompt, followDelegations, holdUnreadable, isEpic, mayControl, ownSession, refuseDelegation, releaseHold, startChain, unreadableText, watch } from './linear-chain.ts'
 
 export const SOURCE = 'linear'
 export const HEALTH = 'linear'
@@ -385,8 +385,7 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
         ? await client.issueContext(String(trigger.meta.issue), signal).catch((error: unknown) => { if (signal.aborted) throw error; round.contextFailed++; return undefined })
         : undefined
       if (context) releaseHold(ctx, session.id)
-      // An Issue with sub-issues is worked through them; it never gets a worker of its own.
-      if (context?.children.nodes.length) {
+      if (context && isEpic(ctx, String(trigger.meta.issue), context)) {
         const delegation = found.human && session.issue?.delegate?.id === viewer && !personComment(session, viewer)
         if (delegation && mayControl(ctx, found.actor.id)) {
           await startChain(ctx, client, session, context, viewer, config.chainParallel, signal)
@@ -424,6 +423,8 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
     const open = issueId ? openTicketOf(issueId) : undefined
     const found = promptTrigger(prompt, viewer, !open)
     if (!found) continue
+    // The newest prompt is read again every round: one answered here must not reach a later ticket, one a ticket took in must not start a chain.
+    if (open ? ctx.state.get(CHAIN_KEYS.run(prompt.id)) || ctx.state.get(KEYS.seen(prompt.id)) : ctx.triggers.get(found.id)) continue
     try {
       let trigger: Trigger
       let served = false
@@ -452,7 +453,8 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
   await followTickets(ctx, client, config, round, signal)
   await followIssues(ctx, client, config, viewer, round, signal, !sessionsFailed && !ctx.state.get(KEYS.sessionsBacklog))
   await advanceChains(ctx, client, config, viewer, round, signal)
-  prune(ctx)
+  const complete = !sessions.unreadable && !prompts.unreadable && !ctx.state.get(KEYS.sessionsBacklog) && !ctx.state.get(KEYS.promptsBacklog)
+  prune(ctx, complete ? new Set([...sessions.items, ...prompts.items].map(item => item.id)) : undefined)
   if (failed || sessionsFailed) throw new RoundFailed('A Linear session or prompt was not taken in; the next round reads it again', round)
   return round
 }
@@ -480,8 +482,11 @@ const storedTime = (value: unknown): string | undefined => {
   const at = typeof value === 'object' && value !== null ? (value as { first?: unknown }).first : value
   return typeof at === 'string' && ISO_TIME.test(at) ? at : undefined
 }
-/** Hourly, drops once-only markers older than CLOSE_HORIZON_MS, except a followed ticket's; a marker without a time gets one, to age from then. */
-function prune(ctx: SourceContext): void {
+/**
+ * Hourly, drops once-only markers older than CLOSE_HORIZON_MS, except a followed ticket's; a marker without a time gets one, to age from then.
+ * The next round reads the sessions and prompts in `replayed` again, so their markers stay; without `replayed` those of all do.
+ */
+function prune(ctx: SourceContext, replayed: Set<string> | undefined): void {
   const { keys } = ctx.state
   if (!keys) return
   const last = ctx.state.get<string>(KEYS.pruned)
@@ -496,6 +501,7 @@ function prune(ctx: SourceContext): void {
     return typeof session === 'string' ? [session] : []
   }))
   const kept = (prefix: string, rest: string) => prefix === 'linear-linked:' ? sessions.has(rest.split(':')[0]!)
+    : prefix === 'linear-seen:' || prefix === 'linear-chain-run:' ? !replayed || replayed.has(rest)
     : (prefix === 'linear-completed:' || prefix === 'linear-follow-failed:') && followed.has(rest.split(':')[0]!)
   for (const prefix of PRUNED) {
     for (const key of keys(prefix)) {
