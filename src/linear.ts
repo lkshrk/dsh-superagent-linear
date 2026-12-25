@@ -163,10 +163,11 @@ export function sessionTrigger(session: Session, viewer: string): Trigger | unde
   const issue = session.issue
   if (!issue || session.creator?.id === viewer) return undefined
   const url = session.url ?? issue.url
-  const text = issueText(issue, personComment(session, viewer))
+  const comment = personComment(session, viewer)
+  const text = issueText(issue, comment)
   return { id: `linear:session:${session.id}`, source: SOURCE, threads: [{ source: SOURCE, id: threadOf(issue.id) }],
     actor: { source: SOURCE, id: session.creator?.id ?? '' }, human: !!session.creator, addressed: 'direct', at: session.createdAt, text,
-    channel: channel(issue, session.id, url), url, meta: meta(issue, session.id, 'session') }
+    channel: channel(issue, session.id, url), url, meta: { ...meta(issue, session.id, 'session'), ...comment ? { comment } : {} } }
 }
 /** The Trigger of a person's prompt in a session; a stop signal says so in its text, and one that `starts` a ticket carries the Issue text too. */
 export function promptTrigger(prompt: Prompt, viewer: string, starts = false): Trigger | undefined {
@@ -178,7 +179,7 @@ export function promptTrigger(prompt: Prompt, viewer: string, starts = false): T
     actor: { source: SOURCE, id: prompt.user.id }, human: true, addressed: 'direct', at: prompt.createdAt,
     text: stop ? `Stop requested in Linear.${body ? `\n\n${body}` : ''}` : starts ? issueText(issue, body.trim()) : body,
     channel: channel(issue, prompt.agentSession.id, issue.url), url: issue.url,
-    meta: { ...meta(issue, prompt.agentSession.id, 'prompt'), activity: prompt.id, ...stop ? { signal: 'stop' } : {} } }
+    meta: { ...meta(issue, prompt.agentSession.id, 'prompt'), activity: prompt.id, ...starts && !stop ? { comment: body.trim() } : {}, ...stop ? { signal: 'stop' } : {} } }
 }
 
 /** The stop Trigger for a ticket whose Issue is no longer delegated to the app, from the change that removed it when the history has it. */
@@ -197,9 +198,9 @@ const SUB_ISSUE_STATES: Record<string, string> = { completed: 'done', canceled: 
 export const PARENT_DESCRIPTION_LIMIT = 1500
 const SUB_ISSUES_SHOWN = 8
 const PARENT_TITLE_LIMIT = 80
-const oneLine = (text: string, limit: number) => {
-  const flat = text.replace(/\s+/g, ' ').trim()
-  return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat
+export const oneLine = (text: string, limit: number) => {
+  const points = [...text.replace(/\s+/g, ' ').trim()]
+  return points.length > limit ? `${points.slice(0, limit - 1).join('')}…` : points.join('')
 }
 export function withContext(trigger: Trigger, context: IssueContext | undefined): Trigger {
   if (!context) return trigger

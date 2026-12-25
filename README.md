@@ -147,7 +147,7 @@ dsh-superagent's messages go back as activities in the session:
 
 Each activity id derives from the message id, so a retry never posts twice. A message to a session Linear no longer has is dropped.
 
-The Source also shows a ticket's progress in its session: its place in the queue, its start, a blocked or failed worker, its pull request, and the result of that pull request's CI. Each is sent once per change. [Session states](docs/linear-integration.md#session-states) lists the messages and what Linear shows.
+The Source also shows a ticket's progress in its session: its place in the queue, its start, a question answered in another Source, a blocked or failed worker, its pull request, and the result of that pull request's CI. Each is sent once per change. [Session states](docs/linear-integration.md#session-states) lists the messages and what Linear shows.
 
 Some of this needs fields of a newer dsh-superagent. Without them the rest still works: a question goes out as a `response`, and the queue position or the CI result is left out.
 

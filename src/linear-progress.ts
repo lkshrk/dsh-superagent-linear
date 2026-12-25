@@ -1,17 +1,21 @@
 /** Shows a ticket's progress in its Linear session: queued, started, stuck, its pull request and that one's CI, each once per change. */
 import { stableUuid, type ActivityContent, type LinearClient } from './linear-api.ts'
-import { SOURCE, attempt, pullLabel, type Round } from './linear.ts'
-import type { Checks, SourceContext, Ticket, TicketCursor, TicketStage } from './types.ts'
+import { SOURCE, attempt, oneLine, pullLabel, type Round } from './linear.ts'
+import type { Checks, SourceContext, Ticket, TicketCursor, TicketStage, Trigger } from './types.ts'
 
 export const PROGRESS_KEYS = { cursor: 'linear-stage-cursor', tickets: 'linear-progress' }
 const PAGE = 500
+const ANSWER_LIMIT = 200
+/** Someone who saw the question writes later than this; less can be a message from before it, by a clock that is ahead. */
+const ANSWER_AFTER_MS = 5000
+const SOURCE_NAMES: Record<string, string> = { github: 'GitHub', signal: 'Signal', feishu: 'Feishu' }
 const RETRY_MAX_MS = 5 * 60_000
 /** The first retry comes with the next round; from then on the wait doubles. */
 const retryDelay = (failures: number) => failures < 2 ? 0 : Math.min(10_000 * 2 ** (failures - 1), RETRY_MAX_MS)
 
 type Shown = 'queued' | 'working' | 'asking' | 'stuck' | 'review'
-/** `since` and `step` number the activities; `pulls` lists the Threads announced as opened, `checks` the commit and CI outcome announced, by Thread. */
-export interface Progress { since: string; step: number; stage?: TicketStage; shown?: Shown; started?: boolean; pulls: string[]; checks: Record<string, string>; retry?: { seed: string; count: number; at: string } }
+/** `question` is the last one asked in Linear, `settled` with the time its answer came in. `since` and `step` number the activities; `pulls` lists the Threads announced as opened, `checks` the commit and CI outcome announced, by Thread. */
+export interface Progress { since: string; step: number; stage?: TicketStage; shown?: Shown; started?: boolean; pulls: string[]; checks: Record<string, string>; question?: { id: string; at: string; session?: string; settled?: string }; retry?: { seed: string; count: number; at: string } }
 
 function shownFor(stage: TicketStage | undefined, position: number): Shown | undefined {
   if (position > 0) return 'queued'
@@ -37,6 +41,40 @@ function askedIn(ctx: SourceContext, ticket: Ticket): string | undefined {
   const channel = ticket.attention?.triggerId ? ctx.triggers.get(ticket.attention.triggerId)?.channel : undefined
   return channel?.source === SOURCE ? channel.address.session : undefined
 }
+
+const latestReport = (ticket: Ticket) => (ticket.assignments ?? []).flatMap(({ report }) => report ? [report.at] : []).sort().at(-1)
+/** Remembers a new question asked in Linear, with the time of the report that asked it. */
+function noteQuestion(ctx: SourceContext, ticket: Ticket, progress: Progress): boolean {
+  const { attention } = ticket
+  if (!attention?.id || attention.id === progress.question?.id) return false
+  const at = latestReport(ticket)
+  const raised = attention.triggerId ? ctx.triggers.get(attention.triggerId)?.channel : undefined
+  if (!at || (raised && raised.source !== SOURCE)) return false
+  const session = askedIn(ctx, ticket)
+  progress.question = { id: attention.id, at, ...session ? { session } : {} }
+  return true
+}
+/** What a person wrote in a message, with the names of its attachments; a delegated Issue brings its description but no comment. */
+function wrote({ source, meta, text }: Trigger): string {
+  if (source === SOURCE) return typeof meta.comment === 'string' ? meta.comment : meta.kind === 'session' || meta.kind === 'chain' ? '' : text
+  if (source !== 'signal') return text
+  const said = text.split('\n\n> quoted: ')[0]!.replace(/^\[attachment signal:.*$/gm, '')
+  const attachments = Array.isArray(meta.attachments) ? meta.attachments as { filename?: string }[] : []
+  return [said, ...attachments.map(({ filename }) => `[attachment ${filename?.trim() || 'unnamed'}]`)].join(' ')
+}
+/** The first message a person sent the ticket after its question; a stop or a comment on a pull request it follows is none. */
+function answerTo(ctx: SourceContext, ticket: Ticket, asked: string): { source: string; text: string; at: string } | undefined {
+  const followed = (ticket.follows ?? []).map(follow => follow.thread)
+  for (const input of ticket.inputs ?? []) {
+    if (input.kind !== 'trigger' || !input.human || input.context || input.at <= asked) continue
+    const trigger = ctx.triggers.get(input.triggerId ?? '')
+    if (!trigger || Date.parse(trigger.at) - Date.parse(asked) < ANSWER_AFTER_MS || trigger.meta.signal === 'stop') continue
+    const text = oneLine(wrote(trigger), ANSWER_LIMIT)
+    if (text && !trigger.threads.some(thread => followed.includes(`${thread.source}:${thread.id}`))) return { source: trigger.source, text, at: input.at }
+  }
+  return undefined
+}
+const answeredText = ({ source, text }: { source: string; text: string }) => `The question was answered in ${SOURCE_NAMES[source] ?? source}: ${text}`
 
 const isChecks = (value: unknown): value is Checks => {
   const checks = value as Partial<Checks> | null | undefined
@@ -91,11 +129,11 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
     const origin = ticket && originOf(ticket)
     if (!ticket || ticket.ended || !origin) { delete all[id]; save(); continue }
     const session = String(origin.meta.session)
-    const post = async (seed: string, content: ActivityContent, ephemeral = false, target = session): Promise<boolean> => {
+    const post = async (seed: string, content: ActivityContent, ephemeral = false, target = session, settles?: string): Promise<boolean> => {
       if (content.type !== 'elicitation') {
         // Read again before each post, as a question may have gone out since the round began.
         const attention = ctx.tickets.get(id)?.attention
-        if (attention && !attention.default) return false
+        if (attention && !attention.default && !(settles && attention.id === settles)) return false
         if (progress.retry?.seed === seed && Date.now() < Date.parse(progress.retry.at)) { round.followFailed++; return false }
       }
       const posted = await attempt(ctx, round, id, `progress:${seed}`, `showing progress in session ${target}`,
@@ -108,11 +146,29 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
       return posted
     }
 
+    if (noteQuestion(ctx, ticket, progress)) save()
+    const { question } = progress
+    if (question && !question.settled) {
+      const answer = answerTo(ctx, ticket, question.at)
+      if (answer && answer.source !== SOURCE) {
+        const type = progress.stage?.stage === 'idle' || (progress.stage?.stage === 'person' && progress.stage.action === 'review') ? 'response' : 'thought'
+        if (!await post(`answered:${question.id}:${question.at}`, { type, body: answeredText(answer) }, false, question.session, question.id)) continue
+      }
+      if (answer || ticket.attention?.id !== question.id) { question.settled = answer?.at ?? question.at; save() }
+    }
+
     const position = queue.indexOf(id) + 1
     const shown = shownFor(progress.stage, position)
-    if (shown && shown !== progress.shown) {
-      const content = changeText(progress, shown, position, ticket.attention)
+    const settled = shown === 'asking' && progress.question?.id === ticket.attention?.id ? progress.question?.settled : undefined
+    const reported = latestReport(ticket)
+    // The worker reported after the answer and left the question open.
+    const reopened = settled !== undefined && reported !== undefined && reported > settled
+    if (shown && (shown !== progress.shown || reopened)) {
+      const content: ActivityContent | undefined = settled && !reopened ? undefined
+        : reopened && ticket.attention && !ticket.attention.default ? { type: 'elicitation', body: `The worker still waits for your answer: ${ticket.attention.question}` }
+        : changeText(progress, shown, position, ticket.attention)
       if (content && !await post(`${progress.since}:${progress.step}:${shown}`, content, shown === 'queued', shown === 'asking' ? askedIn(ctx, ticket) : undefined)) continue
+      if (reopened && question) progress.question = { id: question.id, at: reported, ...question.session ? { session: question.session } : {} }
       progress.shown = shown
       progress.step++
       if (shown !== 'queued') progress.started = true

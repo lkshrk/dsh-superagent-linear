@@ -110,12 +110,14 @@ The mapping from activity to state follows Linear's description of the activity 
 | Its worker started | "Started.", a `thought` | `tickets.changed` |
 | Its worker goes on after a question, a blocked, failed or ready report, or the queue | "Working again.", a `thought` | `tickets.changed` |
 | Its worker went on with a question's default and ended its turn unanswered | An `elicitation` that repeats the question and names the default, in the session of the message that raised it, else where the ticket started | `tickets.changed`, `attention.default` on the ticket |
+| A question asked in Linear was answered in another Source, such as Signal | "The question was answered in Signal: …" with the first 200 characters of the answer, a `thought`, in the session that asked, so that it no longer waits for input | `tickets.changed`, `inputs` and `assignments` on the ticket |
 | Its worker is blocked or failed, without a question | An `error` that asks the person to write in the session | `tickets.changed` |
 | It opened a pull request | "Opened Pull request #12." with a link | `tickets.changed` |
 | Every check on that pull request's head commit finished | "CI on Pull request #12 at 1a2b3c4 passed.", or how many checks failed; again when the outcome on that commit changes | `tickets.changed`, `meta.checks` on the pull request's Thread |
 
 - A question or result is dsh-superagent's own message. It marks a question with `question` on the message: `waits` goes out as an `elicitation`; `continues`, for a question whose default the worker follows, as a `response` with the signal `continue`, so that the session stays `active`. Without that mark a question goes out as a plain `response`.
 - While the session waits for a person, news about the pull request is held back, as it would hide the question. The ticket is read again before each message, so a question that arrives during a round also holds back the rest. After a result, or while no worker runs, it goes out as a `response`, so that the session stays `complete`. The next start is then announced with "Working again.".
+- The first message a person sends the ticket after its question counts as the answer. It has to be written at least 5 seconds after the question. A stop, an empty message, a new delegation of the Issue and a comment on a pull request the ticket follows do not count. An answered question is asked again, as an `elicitation`, only when the worker reports after the answer and leaves the question open. dsh-superagent itself keeps the question open until the worker reports again. A prompt written after the answer still reaches the worker, as a later instruction.
 - Tickets already open when the Source first runs with this get no messages about what happened before. Their current stage is read once, so that news does not hide a question they wait on.
 - The text of a question names its default because dsh-superagent's prompts ask for it; the Source sends that text unchanged.
 
