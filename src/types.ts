@@ -17,14 +17,19 @@ export interface Trigger {
   url?: string
   meta: Record<string, unknown>
 }
-export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string }
+/** `question` marks a reply that asks a person, and whether the work waits for the answer; hosts before it never set it. */
+export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string; question?: 'waits' | 'continues' }
 export type ReceiveResult = string
 export type ScopeResult = { listened: true; observed: boolean; row?: string } | { listened: false; reason: string }
 export type Health = { state: 'starting' | 'ready' | 'paused' | 'error'; detail: string; at?: string }
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
 export interface Ticket { id: string; follows?: Follow[]; origin: { triggerId: string; triggerIds: string[] }; execution?: { repository?: string }
-  ended?: { at: string }; issueClosed?: string }
+  ended?: { at: string }; issueClosed?: string; attention?: { question: string; default?: string; triggerId?: string } }
 export interface Thread { meta: Record<string, unknown> }
+export type TicketStage = { stage: 'person'; action: string } | { stage: 'working'; action?: string } | { stage: 'idle' } | { stage: 'ended' }
+export interface TicketCursor { at: string; id: string }
+/** The checks on a pull request's head commit, as the GitHub Source keeps them in its Thread's `meta.checks`. */
+export interface Checks { head: string; total: number; failed: number; running: number }
 
 type FieldBase = { key: string; label: Localized; hint?: Localized; advanced?: boolean; optional?: boolean }
 export type FieldSpec =
@@ -45,8 +50,16 @@ export interface SourceContext {
   /** `keys` lists the keys starting with a prefix; hosts before it have none. */
   state: { get<V>(key: string): V | undefined; set<V>(key: string, value: V | undefined): void; keys?(prefix: string): string[] }
   threads: { get(key: string): Thread | undefined; describe(key: string, description: { label?: string; url?: string }): void }
-  /** `issueClosed` reports that the Issue a ticket started on closed; hosts before it have none. */
-  tickets: { get(id: string): Ticket | undefined; open(): Ticket[]; issueClosed?(id: string, at: string): void }
+  tickets: {
+    get(id: string): Ticket | undefined
+    open(): Ticket[]
+    /** Reports that the Issue a ticket started on closed; hosts before it have none. */
+    issueClosed?(id: string, at: string): void
+    /** The tickets changed after a position, at most `limit`, with their stage; hosts before it have none. */
+    changed?(after: TicketCursor, limit: number): { items: { ticket: Ticket; stage: TicketStage }[]; next: TicketCursor }
+    /** The tickets waiting for a free worker slot, next to start first; hosts before it have none. */
+    queue?(): string[]
+  }
   triggers: { get(id: string): Trigger | undefined }
   report(entry: string, health: Health): void
 }

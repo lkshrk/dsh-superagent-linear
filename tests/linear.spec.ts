@@ -9,7 +9,8 @@ import { CLOSE_HORIZON_MS, DELEGATION_INTERVAL_MS, DOCUMENTS_LIMIT, FOLLOW_RETRY
 import { apply } from '../src/index.ts'
 import type { Waker } from '../src/webhook.ts'
 import { ADOPT_MS, CHAIN_KEYS, DELEGATION_GRACE_MS, HOLD_MS, REDELEGATION_GIVE_UP_MS, chainTrigger, ownSession, redelegationTrigger, type ChainRecord } from '../src/linear-chain.ts'
-import type { OutboundMessage, SourceContext, Ticket, Trigger } from '../src/types.ts'
+import { PROGRESS_KEYS } from '../src/linear-progress.ts'
+import type { OutboundMessage, SourceContext, Ticket, TicketStage, Trigger } from '../src/types.ts'
 
 const VIEWER = 'app-user', OWNER = 'owner-1', TEAM = 'team-web', OTHER_TEAM = 'team-ops'
 let dir: string
@@ -514,12 +515,78 @@ describe('polling', () => {
       reads.length = 0
       const round = await pollLinear(h.ctx, stub.client, config({ teams }), signal())
       expect(round.mislabelled).toEqual(['WEB-1'])
+      expect([...h.state.keys()].filter(key => key.startsWith('linear-chain-held:'))).toEqual([])
       expect(h.received.filter(trigger => trigger.meta.issue === 'issue-1')).toEqual([])
       expect(reads).toEqual([{ id: 'issue-1' }, { id: 'issue-1', after: '50' }, { id: 'issue-1' }, { id: 'issue-1', after: '50' }])
       const polls = stub.calls.flatMap(call => call.query && /agent(Sessions|Activities)\(first/.test(call.query) ? [call.query] : [])
       expect(stub.calls.find(call => call.query?.includes('IssueLabels'))!.query).toContain('nodes { name parent { name } } pageInfo { hasNextPage endCursor }')
       expect(polls).toHaveLength(4)
       for (const query of polls) expect(query).toContain('labels(first: 20) { nodes { name parent { name } } }')
+    })
+
+    it('gives up labels that stay unreadable for 10 minutes with one message, and moves the cursors on', async () => {
+      const many = { ...issue(TEAM, 1), delegate: { id: VIEWER }, labels: { nodes: Array.from({ length: 20 }, (_, n) => labelNode(`l${n}`)) } }
+      const stub = linear({ agentSessions: () => ({ agentSessions: page([session('s1', '2026-11-12T10:01:00.000Z', { issue: many })]) }),
+        agentActivities: () => ({ agentActivities: page([prompt('a1', '2026-11-12T10:04:00.000Z', { agentSession: { id: 's1', issue: many } })]) }),
+        agentActivityCreate: () => ({ agentActivityCreate: { success: true } }), IssueLabels: () => { throw new Error('Internal error') } })
+      const h = context()
+      h.state.set(KEYS.sessions, T0); h.state.set(KEYS.prompts, T0)
+      const poll = () => pollLinear(h.ctx, stub.client, config({ teams: [{ key: 'WEB', repository: 'acme/widgets' }] }), signal())
+      const errors = () => stub.calls.filter(call => call.query?.includes('agentActivityCreate'))
+        .map(call => (call.variables!.input as { content: { type: string; body: string } }).content).filter(content => content.type === 'error')
+      await expect(poll()).rejects.toThrow('not taken in')
+      expect(errors()).toEqual([])
+      for (const id of ['s1', 'a1']) h.state.set(CHAIN_KEYS.held(`labels:${id}`), new Date(Date.now() - HOLD_MS - 1000).toISOString())
+      await poll()
+      const text = { type: 'error', body: 'Could not read the labels of WEB-1; write exactly "start" in this session to retry.' }
+      expect(errors()).toEqual([text, text])
+      expect(h.state.get(CHAIN_KEYS.watched)).toMatchObject({ 'issue-1': { session: 's1' } })
+      expect([h.state.get(KEYS.sessions), h.state.get(KEYS.prompts)]).not.toContain(T0)
+      await poll()
+      expect(errors()).toHaveLength(2)
+      expect(h.received).toEqual([])
+      const elsewhere = context()
+      elsewhere.state.set(KEYS.sessions, T0); elsewhere.state.set(KEYS.prompts, T0)
+      await pollLinear(elsewhere.ctx, stub.client, config({ teams: [{ key: 'ELSE', repository: 'acme/widgets' }] }), signal())
+      expect([...elsewhere.state.keys()].filter(key => key.startsWith('linear-chain-held:'))).toEqual([])
+    })
+
+    it('refuses a session it answered but still held when its label changes, and does not start it once the label is right', async () => {
+      const held = session('s1', '2026-11-12T10:01:00.000Z'), items = [held], errors: string[] = []
+      let down = true
+      const stub = linear({ agentSessions: () => ({ agentSessions: page(items) }), agentActivities: () => ({ agentActivities: page([]) }),
+        agentActivityCreate: variables => {
+          const { content } = variables.input as { content: { type: string; body: string } }
+          if (content.type === 'error') errors.push(content.body)
+          return { agentActivityCreate: { success: true } }
+        },
+        IssueContext: () => { if (down) throw new Error('Internal error'); return { issue: { parent: null, children: { nodes: [], pageInfo: { hasNextPage: false } } } } } })
+      const h = context()
+      h.state.set(KEYS.sessions, T0); h.state.set(KEYS.prompts, T0)
+      const poll = () => pollLinear(h.ctx, stub.client, config({ teams: [{ key: 'WEB', repository: 'acme/widgets' }] }), signal())
+      await expect(poll()).rejects.toThrow('not taken in')
+      items[0] = { ...held, issue: { ...held.issue!, labels: { nodes: [labelNode('Repo/other')] } } }
+      down = false
+      for (let turn = 0; turn < 2; turn++) expect((await poll()).mislabelled).toEqual(['WEB-1'])
+      expect(errors).toEqual([expect.stringContaining('Not taken in: the Repo label of WEB-1')])
+      items[0] = held
+      await poll()
+      expect(h.received).toEqual([])
+    })
+
+    it('does not call an Issue mislabelled whose session it took in before the label changed', async () => {
+      const taken = session('s1', '2026-11-12T10:01:00.000Z'), items = [taken]
+      const stub = linear({ agentSessions: () => ({ agentSessions: page(items) }), agentActivities: () => ({ agentActivities: page([]) }),
+        agentActivityCreate: () => ({ agentActivityCreate: { success: true } }) })
+      const h = context()
+      h.state.set(KEYS.sessions, T0); h.state.set(KEYS.prompts, T0)
+      const poll = () => pollLinear(h.ctx, stub.client, config({ teams: [{ key: 'WEB', repository: 'acme/widgets' }] }), signal())
+      await poll()
+      expect(h.received).toHaveLength(1)
+      items[0] = { ...taken, issue: { ...taken.issue!, labels: { nodes: [labelNode('Repo/other')] } } }
+      expect((await poll()).mislabelled).toEqual([])
+      items[0] = { ...taken, issue: { ...taken.issue!, labels: { nodes: Array.from({ length: 20 }, (_, n) => labelNode(`l${n}`)) } } }
+      await expect(poll()).resolves.toBeDefined()
     })
 
     it('names a project whose repository is not listed in health, and leaves its Issues out', async () => {
@@ -812,7 +879,7 @@ describe('polling', () => {
     const controller = new AbortController()
     vi.mocked(fresh.ctx.report).mockImplementation(() => { controller.abort() })
     await watchLinear(fresh.ctx, stub.client, controller.signal)
-    expect(vi.mocked(fresh.ctx.report).mock.calls.at(-1)![1].detail).toContain('; pull request links or Issue completions failing: 1')
+    expect(vi.mocked(fresh.ctx.report).mock.calls.at(-1)![1].detail).toContain('; pull request links, Issue completions or progress messages failing: 1')
   })
   it('keeps an ended ticket followed while linking its pull request fails, and drops it once the link is in', async () => {
     let failing = true
@@ -1748,13 +1815,41 @@ describe('chain', () => {
     }
   })
 
+  it('says nothing more to a stop it followed when the epic\'s Repo label names another repository', async () => {
+    const w = world()
+    w.epic(); w.kid(2)
+    w.delegate('es1')
+    await w.round()
+    const moved = { ...chainSession('x', w.epics.get('epic-1')!, T0).issue!, labels: { nodes: [labelNode('Repo/other')] } }
+    w.prompt('p1', 'epic-1', { signal: 'stop', content: { body: '' }, agentSession: { id: 'es1', issue: moved } })
+    await w.round()
+    const before = w.activities.length
+    const round = await w.round()
+    expect(w.activities.slice(before)).toEqual([])
+    expect(round.mislabelled).toEqual([])
+  })
+
+  it('does not pass a prompt refused for its team on to the ticket the Issue gets later', async () => {
+    const w = world()
+    w.epic()
+    const elsewhere = { ...chainSession('x', w.epics.get('epic-1')!, T0).issue!, project: { id: 'p-x', name: 'Elsewhere' } }
+    w.prompt('p1', 'epic-1', { content: { body: 'go on' }, agentSession: { id: 'es1', issue: elsewhere } })
+    const teams = config({ teams: [{ key: 'WEB', projects: [{ id: 'p-a', repository: 'acme/widgets' }] }] })
+    expect((await pollLinear(w.ctx, w.stub.client, teams, signal())).unmapped).toEqual(['WEB-10'])
+    const origin = sessionTrigger(chainSession('es2', w.epics.get('epic-1')!, T0), VIEWER)!
+    await w.ctx.receive(origin)
+    w.tickets.push({ id: 't-own', origin: { triggerId: origin.id, triggerIds: [origin.id] } })
+    await w.round()
+    expect(w.received.map(trigger => trigger.id)).toEqual([origin.id])
+  })
+
   it('does not pass a refused prompt, nor a refused stop, on to the ticket the Issue gets later', async () => {
     for (const signal of [undefined, 'stop']) {
       const w = world()
       w.epic().labels = ['Repo/other']
       const wrong = { ...chainSession('x', w.epics.get('epic-1')!, T0).issue!, labels: { nodes: [labelNode('Repo/other')] } }
       w.prompt('p1', 'epic-1', { ...signal ? { signal } : {}, content: { body: 'go on' }, agentSession: { id: 'es1', issue: wrong } })
-      expect((await w.round()).mislabelled).toEqual(['WEB-10'])
+      for (let turn = 0; turn < 2; turn++) expect((await w.round()).mislabelled).toEqual(['WEB-10'])
       const origin = sessionTrigger(chainSession('es2', w.epics.get('epic-1')!, T0), VIEWER)!
       await w.ctx.receive(origin)
       w.tickets.push({ id: 't-own', origin: { triggerId: origin.id, triggerIds: [origin.id] } })
@@ -2646,6 +2741,14 @@ describe('chain', () => {
       expect(w.historyReads).toEqual(['epic-1'])
     })
 
+    it('reads the delegation of an Issue it never knew when all its sub-issues are closed', async () => {
+      const w = world()
+      w.epic('epic-2', 'WEB-20'); w.kid(5, { epic: 'epic-2', state: 'completed' })
+      w.redelegate('h2', undefined, 'epic-2')
+      await w.round()
+      expect(w.historyReads).toEqual(['epic-2'])
+    })
+
     it('starts nothing from later changes of an Issue an app delegated to itself', async () => {
       const w = world()
       w.epic().delegate = null; w.kid(2)
@@ -3104,6 +3207,373 @@ describe('chain', () => {
   })
 })
 
+describe('progress', () => {
+  const WORKING: TicketStage = { stage: 'working' }, QUEUED: TicketStage = { stage: 'working', action: 'queued' }
+  const person = (action: string): TicketStage => ({ stage: 'person', action })
+  const URL = 'https://github.com/acme/widgets/pull/41'
+  function progressing(options: { before?: Ticket[]; threads?: Record<string, Record<string, unknown>> } = {}) {
+    const said: { session: string; type: string; body: string; ephemeral?: boolean }[] = []
+    const failures = { count: 0, afterStore: 0, lookup: 0 }
+    const hooks: { said?: () => void } = {}
+    let tries = 0
+    const ids = new Set<string>()
+    const stub = linear({
+      agentSessions: () => ({ agentSessions: page([]) }), agentActivities: () => ({ agentActivities: page([]) }),
+      agentActivityCreate: variables => {
+        tries++
+        if (failures.count) { failures.count--; throw new Error('Internal error') }
+        const input = variables.input as { id: string; agentSessionId: string; ephemeral?: boolean; content: { type: string; body: string } }
+        if (ids.has(input.id)) throw new Error('Conflict: id already in use')
+        ids.add(input.id)
+        said.push({ session: input.agentSessionId, ...input.content, ...input.ephemeral ? { ephemeral: true } : {} })
+        hooks.said?.()
+        if (failures.afterStore) { failures.afterStore--; throw new Error('Timeout') }
+        return { agentActivityCreate: { success: true } }
+      },
+      'agentActivity(id': variables => {
+        if (failures.lookup) { failures.lookup--; throw new Error('Timeout') }
+        return { agentActivity: ids.has(String(variables.id)) ? { id: variables.id } : null }
+      }, agentSessionUpdate: () => ({ agentSessionUpdate: { success: true } }),
+    })
+    const origin = sessionTrigger(session('s1', T0), VIEWER)!
+    const tickets = options.before ?? []
+    const threads = options.threads ?? {}
+    const h = context({ tickets, threads, triggers: [origin, { ...origin, id: 'feishu:1', source: 'feishu' }] })
+    h.state.set(KEYS.sessions, T0); h.state.set(KEYS.prompts, T0)
+    let changes: { ticket: Ticket; stage: TicketStage }[] = [], queue: string[] = []
+    h.ctx.tickets.open = () => tickets.filter(ticket => !ticket.ended)
+    h.ctx.tickets.changed = (_after, limit) => ({ items: changes.splice(0, limit), next: { at: T0, id: 'x' } })
+    h.ctx.tickets.queue = () => queue
+    return { ...h, said, failures, hooks, tries: () => tries, threads, tickets,
+      ticket(id = 't1', triggerId = origin.id): Ticket { const ticket: Ticket = { id, origin: { triggerId, triggerIds: [triggerId] } }; tickets.push(ticket); return ticket },
+      async round(ticket?: Ticket, stage?: TicketStage, waiting: string[] = []) {
+        if (ticket && stage) changes = [{ ticket, stage }]
+        queue = waiting
+        const before = said.length
+        const round = await pollLinear(h.ctx, stub.client, config(), signal())
+        return { round, said: said.slice(before).map(item => [item.type, item.body]) }
+      } }
+  }
+  const T0 = '2026-11-12T10:00:00.000Z'
+
+  it('says once per change that the ticket is queued, started, stuck and working again, and leaves a question to its own message', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    expect((await w.round(ticket, QUEUED)).said).toEqual([])
+    expect((await w.round(undefined, undefined, ['t0', 't1'])).said).toEqual([['thought', 'Queued, position 2.']])
+    expect(w.said[0]).toMatchObject({ session: 's1', ephemeral: true })
+    expect((await w.round(undefined, undefined, ['t1'])).said).toEqual([])
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Started.']])
+    expect(w.said.at(-1)).not.toHaveProperty('ephemeral')
+    expect((await w.round(ticket, WORKING)).said).toEqual([])
+    expect((await w.round(ticket, { stage: 'idle' })).said).toEqual([])
+    expect((await w.round(ticket, person('answer'))).said).toEqual([])
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.']])
+    expect((await w.round(ticket, person('blocked'))).said).toEqual([['error', 'The worker is blocked and waits for a person. Write in this session to let it go on.']])
+    expect((await w.round()).said).toEqual([])
+    ticket.ended = { at: T0 }
+    expect((await w.round(ticket, { stage: 'ended' })).said).toEqual([])
+    expect(w.state.get(PROGRESS_KEYS.tickets)).toEqual({})
+  })
+
+  it('asks again when a worker that went on with a default ends its turn without an answer', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    ticket.attention = { question: 'Blue or green?', default: 'Blue' }
+    expect((await w.round(ticket, WORKING)).said).toEqual([])
+    expect((await w.round(ticket, person('answer'))).said).toEqual([['elicitation', 'The worker finished with its default and now waits for your answer: Blue or green?\n\nIts default: Blue']])
+    expect((await w.round(ticket, person('answer'))).said).toEqual([])
+  })
+
+  it('says once that the pull request opened and that CI finished on each head, holds both behind a question, and keeps a finished turn finished', async () => {
+    const w = progressing({ threads: { 'github:41': { url: URL }, 'github:7': { url: 'https://github.com/acme/widgets/pull/7' } } })
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    ticket.follows = [{ thread: 'github:41', own: true }, { thread: 'github:7', own: false }]
+    const checks = (head: string, running: number, failed = 0, total = 3) => { w.threads['github:41'] = { url: URL, checks: { head, total, failed, running } } }
+    checks('aaaaaaaaaa', 0, 0, 0)
+    expect((await w.round()).said).toEqual([['thought', `Opened [Pull request #41](${URL}).`]])
+    checks('aaaaaaaaaa', 1, 1)
+    expect((await w.round()).said).toEqual([])
+    checks('aaaaaaaaaa', 0, 1)
+    expect((await w.round(ticket, person('answer'))).said).toEqual([])
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.'], ['thought', `CI on [Pull request #41](${URL}) at aaaaaaa failed: 1 of 3 checks.`]])
+    checks('aaaaaaaaaa', 0)
+    expect((await w.round()).said).toEqual([['thought', `CI on [Pull request #41](${URL}) at aaaaaaa passed.`]])
+    checks('bbbbbbbbbb', 0)
+    expect((await w.round(ticket, person('review'))).said).toEqual([['response', `CI on [Pull request #41](${URL}) at bbbbbbb passed.`]])
+    expect((await w.round()).said).toEqual([])
+  })
+
+  it('announces nothing old for the tickets open when it first runs, and nothing for a ticket from another Source', async () => {
+    const old: Ticket = { id: 'old', origin: { triggerId: 'linear:session:s1', triggerIds: [] }, follows: [{ thread: 'github:41', own: true }] }
+    const w = progressing({ before: [old], threads: { 'github:41': { url: URL, checks: { head: 'aaaaaaaaaa', total: 1, failed: 0, running: 0 } } } })
+    expect((await w.round()).said).toEqual([])
+    expect((await w.round(old, WORKING)).said).toEqual([])
+    expect((await w.round(old, person('failed'))).said).toEqual([['error', 'The worker has failed and waits for a person. Write in this session to let it go on.']])
+    expect((await w.round(w.ticket('chat', 'feishu:1'), WORKING)).said).toEqual([])
+  })
+
+  it('tries a message Linear did not take again next round, and says so in health', async () => {
+    const w = progressing()
+    await w.round()
+    w.failures.count = 1
+    const failed = await w.round(w.ticket(), WORKING)
+    expect([failed.said, failed.round.followFailed]).toEqual([[], 1])
+    const again = await w.round()
+    expect([again.said, again.round.followFailed]).toEqual([[['thought', 'Started.']], 0])
+  })
+
+  it.each(['answer', 'blocked'])('takes a stage of before its first round (%s) as shown, and lets no news cover it', async action => {
+    const before: Ticket = { id: 't0', origin: { triggerId: sessionTrigger(session('s1', T0), VIEWER)!.id, triggerIds: [] } }
+    const w = progressing({ before: [before], threads: { 'github:7': { url: 'https://github.com/o/r/pull/7' } } })
+    const cursors: string[] = []
+    const { changed } = w.ctx.tickets
+    w.ctx.tickets.changed = (after, limit) => { cursors.push(after.at); return changed!(after, limit) }
+    expect((await w.round(before, person(action))).said).toEqual([])
+    expect(cursors).toEqual([''])
+    before.follows = [{ thread: 'github:7', own: true }]
+    expect((await w.round()).said).toEqual([])
+    expect((await w.round(before, WORKING)).said.map(([, body]) => body)).toEqual(['Working again.', expect.stringMatching(/^Opened /)])
+  })
+
+  it('holds news for a ticket whose stage it never read', async () => {
+    const before: Ticket = { id: 't0', origin: { triggerId: sessionTrigger(session('s1', T0), VIEWER)!.id, triggerIds: [] } }
+    const w = progressing({ before: [before], threads: { 'github:7': { url: 'https://github.com/o/r/pull/7' } } })
+    await w.round()
+    before.follows = [{ thread: 'github:7', own: true }]
+    const held = await w.round()
+    expect([held.said, held.round.progressFailed]).toEqual([[], undefined])
+    expect((await w.round(before, WORKING)).said).toHaveLength(1)
+  })
+
+  it('says that the worker is stuck after a message Linear stored without confirming it', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    Object.assign(w.failures, { afterStore: 1, lookup: 1 })
+    expect((await w.round(ticket, WORKING)).round.followFailed).toBe(1)
+    expect((await w.round(ticket, person('blocked'))).said).toEqual([['error', expect.stringContaining('is blocked')]])
+  })
+
+  it('says the same again for a later change and for a ticket that went on after it ended', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    for (let turn = 0; turn < 2; turn++) {
+      expect((await w.round(ticket, person('blocked'))).said).toHaveLength(1)
+      expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.']])
+    }
+    await w.round(ticket, { stage: 'ended' })
+    await new Promise(resolve => { setTimeout(resolve, 2) })
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Started.']])
+  })
+
+  it('holds news behind a stuck worker, and says nothing about a closed pull request', async () => {
+    const w = progressing({ threads: { 'github:41': { url: URL }, 'github:42': { url: URL } } })
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    ticket.follows = [{ thread: 'github:42', own: true, closed: { at: T0, outcome: 'merged' } }]
+    expect((await w.round()).said).toEqual([])
+    ticket.follows!.push({ thread: 'github:41', own: true })
+    expect((await w.round(ticket, person('blocked'))).said).toEqual([['error', expect.stringContaining('is blocked')]])
+    expect((await w.round()).said).toEqual([])
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.'], ['thought', `Opened [Pull request #41](${URL}).`]])
+  })
+
+  it('leaves the turn finished when CI ends while no worker runs', async () => {
+    const w = progressing({ threads: { 'github:41': { url: URL } } })
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    ticket.follows = [{ thread: 'github:41', own: true }]
+    await w.round()
+    w.threads['github:41'] = { url: URL, checks: { head: 'aaaaaaaaaa', total: 1, failed: 0, running: 0 } }
+    expect((await w.round(ticket, { stage: 'idle' })).said).toEqual([['response', expect.stringContaining('passed')]])
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.']])
+    expect((await w.round(ticket, { stage: 'idle' })).said).toEqual([])
+    expect((await w.round(ticket, WORKING)).said).toEqual([])
+  })
+
+  it('says that work goes on after a pull request was announced while no worker ran', async () => {
+    const w = progressing({ threads: { 'github:41': { url: URL } } })
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    ticket.follows = [{ thread: 'github:41', own: true }]
+    expect((await w.round(ticket, { stage: 'idle' })).said).toEqual([['response', expect.stringMatching(/^Opened /)]])
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.']])
+  })
+
+  it('says each new CI outcome of the same commit, and nothing when only the number of checks grows', async () => {
+    const w = progressing({ threads: { 'github:41': { url: URL } } })
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    ticket.follows = [{ thread: 'github:41', own: true }]
+    await w.round()
+    const result = async (total: number, failed: number) => {
+      w.threads['github:41'] = { url: URL, checks: { head: 'aaaaaaaaaa', total, failed, running: 0 } }
+      return (await w.round()).said.map(([, body]) => /(passed|failed)/.exec(body!)![0])
+    }
+    expect([await result(1, 0), await result(2, 0), await result(3, 1), await result(3, 0), await result(3, 1)])
+      .toEqual([['passed'], [], ['failed'], ['passed'], ['failed']])
+  })
+
+  it('does not ask a question without a default again', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    await w.round(ticket, WORKING)
+    ticket.attention = { question: 'Blue or green?' }
+    expect((await w.round(ticket, person('answer'))).said).toEqual([])
+  })
+
+  it('asks again in the session of the message that raised the question, or where the ticket started when that is not in Linear', async () => {
+    for (const [source, asked] of [['linear', 's2'], ['github', 's1']] as const) {
+      const w = progressing()
+      await w.round()
+      const ticket = w.ticket()
+      await w.round(ticket, WORKING)
+      const start = w.ctx.triggers.get(ticket.origin.triggerId)!
+      await w.ctx.receive({ ...start, id: 'raised', channel: { source, thread: 'x', address: { session: 's2' } } })
+      ticket.attention = { question: 'Blue or green?', default: 'Blue', triggerId: 'raised' }
+      await w.round(ticket, person('answer'))
+      expect(w.said.at(-1)).toMatchObject({ type: 'elicitation', session: asked })
+    }
+  })
+
+  it('follows Issues and chains when the progress cannot be read, and says so in health', async () => {
+    const w = progressing()
+    await w.round()
+    w.ticket()
+    w.ctx.tickets.changed = () => { throw new Error('database is locked') }
+    const order: string[] = []
+    const { get } = w.ctx.state
+    w.ctx.state.get = key => { if (key === CHAIN_KEYS.chains || key === PROGRESS_KEYS.cursor) order.push(key); return get(key) }
+    const { round } = await w.round()
+    expect(round.progressFailed).toBe('Error: database is locked')
+    expect(order.at(-1)).toBe(PROGRESS_KEYS.cursor)
+    expect(order).toContain(CHAIN_KEYS.chains)
+  })
+
+  it('posts nothing over a question that arrives while the round is still posting', async () => {
+    const w = progressing({ threads: { 'github:41': { url: URL } } })
+    await w.round()
+    const first = w.ticket('t1'), second = w.ticket('t2')
+    await w.round(first, WORKING); await w.round(second, WORKING)
+    for (const ticket of [first, second]) ticket.follows = [{ thread: 'github:41', own: true }]
+    w.hooks.said = () => { second.attention = { question: 'Blue or green?' } }
+    expect((await w.round()).said).toHaveLength(1)
+    w.hooks.said = undefined
+    expect((await w.round(second, person('answer'))).said).toEqual([])
+    second.attention = undefined
+    expect((await w.round(second, WORKING)).said.map(([, body]) => body)).toEqual(['Working again.', expect.stringMatching(/^Opened /)])
+  })
+
+  it('does not say that work goes on over a question that just arrived', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    ticket.attention = { question: 'Blue or green?' }
+    expect((await w.round(ticket, WORKING)).said).toEqual([])
+  })
+
+  it('goes on with news while a question with a default is open', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    ticket.attention = { question: 'Blue or green?', default: 'Blue' }
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Started.']])
+  })
+
+  it('says at once that the worker is stuck while an earlier message waits for its retry', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    w.failures.count = 2
+    await w.round(ticket, WORKING); await w.round()
+    const waiting = w.tries()
+    await w.round()
+    expect(w.tries()).toBe(waiting)
+    expect((await w.round(ticket, person('blocked'))).said).toHaveLength(1)
+  })
+
+  it('retries a failing message ever more slowly, at most 5 minutes apart, but a question every round', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-11-12T12:00:00.000Z') })
+    try {
+      const w = progressing()
+      await w.round()
+      const ticket = w.ticket()
+      w.failures.count = Infinity
+      await w.round(ticket, WORKING)
+      const start = Date.now(), at: number[] = [0]
+      while (Date.now() - start < 1_200_000) {
+        vi.setSystemTime(Date.now() + 10_000)
+        const before = w.tries()
+        expect((await w.round()).round.followFailed).toBe(1)
+        if (w.tries() > before) at.push((Date.now() - start) / 1000)
+      }
+      expect(at).toEqual([0, 10, 30, 70, 150, 310, 610, 910])
+      ticket.attention = { question: 'Blue or green?', default: 'Blue' }
+      const before = w.tries()
+      await w.round(ticket, person('answer')); await w.round()
+      expect(w.tries()).toBe(before + 2)
+      w.failures.count = 0
+      expect((await w.round()).said).toHaveLength(1)
+      ticket.attention = undefined
+      expect((await w.round(ticket, WORKING)).said).toHaveLength(1)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('gives each message its own day of retries', async () => {
+    const w = progressing()
+    await w.round()
+    const ticket = w.ticket()
+    w.failures.count = 1
+    await w.round(ticket, WORKING)
+    const failed = [...w.state.keys()].filter(key => key.startsWith('linear-follow-failed:'))
+    expect(failed).toHaveLength(1)
+    w.state.set(failed[0]!, { first: T0, count: 1 })
+    w.failures.count = 1
+    expect((await w.round(ticket, person('blocked'))).round.followFailed).toBe(1)
+    expect((await w.round()).said).toEqual([['error', expect.stringContaining('is blocked')]])
+  })
+
+  it('reads every changed ticket when one read does not return them all', async () => {
+    const w = progressing()
+    await w.round()
+    const reads: string[] = []
+    const ticket = w.ticket()
+    const filler = Array.from({ length: 500 }, (_, n) => ({ ticket: { id: `f${n}`, origin: { triggerId: 'gone', triggerIds: [] } }, stage: WORKING }))
+    w.ctx.tickets.changed = after => { reads.push(after.id); return reads.length === 1 ? { items: filler, next: { at: T0, id: 'page-2' } } : { items: [{ ticket, stage: WORKING }], next: { at: T0, id: 'end' } } }
+    expect((await w.round()).said).toEqual([['thought', 'Started.']])
+    expect(reads).toEqual(['x', 'page-2'])
+    expect(w.state.get(PROGRESS_KEYS.cursor)).toEqual({ at: T0, id: 'end' })
+  })
+
+  it('shows what it can on a host without the queue, and nothing on one without the stages', async () => {
+    const w = progressing()
+    delete w.ctx.tickets.queue
+    await w.round()
+    const ticket = w.ticket()
+    expect((await w.round(ticket, QUEUED)).said).toEqual([])
+    expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Started.']])
+    const bare = progressing()
+    delete bare.ctx.tickets.changed
+    await bare.round()
+    bare.ticket()
+    expect((await bare.round(undefined, undefined, ['t1'])).said).toEqual([])
+    expect(bare.state.get(PROGRESS_KEYS.cursor)).toBeUndefined()
+  })
+})
+
 describe('replies', () => {
   const message = (kind: OutboundMessage['kind']): OutboundMessage => ({ id: 'reply-1', kind, text: 'Done: see the PR',
     channel: { source: 'linear', thread: 'linear:issue:issue-1', address: { session: 's1', issue: 'issue-1', team: TEAM } } })
@@ -3116,6 +3586,17 @@ describe('replies', () => {
     expect(inputs[0]!.id).toBe(stableUuid('message:reply-1'))
     expect(inputs[0]!.id).toBe(inputs[1]!.id)
     expect(String(inputs[0]!.id)).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  })
+  it('asks for input only when the work waits for the answer, and keeps the turn open when it goes on', async () => {
+    const sent: unknown[] = []
+    const stub = linear({ agentActivityCreate: variables => {
+      const { content, signal: mark } = variables.input as { content: { type: string }; signal?: string }
+      sent.push([content.type, mark]); return { agentActivityCreate: { success: true } }
+    } })
+    await sendLinear(stub.client, { ...message('reply'), question: 'waits' })
+    await sendLinear(stub.client, { ...message('reply'), question: 'continues' })
+    await sendLinear(stub.client, message('notice'))
+    expect(sent).toEqual([['elicitation', undefined], ['response', 'continue'], ['response', undefined]])
   })
   it('counts a create Linear stored before failing as sent, retries any other failure, and drops a deleted session', async () => {
     let stored = false

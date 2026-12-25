@@ -58,16 +58,33 @@ async function tell(client: LinearClient, session: string, id: string, content: 
   if (session) await client.activity(session, stableUuid(id), content, false, signal).catch(ignoreGone)
 }
 /** Throws while `key` has been held for less than HOLD_MS, so the round reads it again; returns once the hold ran out. */
-export function holdUnreadable(ctx: SourceContext, key: string): void {
+export function holdUnreadable(ctx: SourceContext, key: string, what = 'sub-issues'): void {
   const held = ctx.state.get<string>(CHAIN_KEYS.held(key))
   if (!held) ctx.state.set(CHAIN_KEYS.held(key), new Date().toISOString())
-  if (!held || Date.now() - Date.parse(held) < HOLD_MS) throw new Error(`The sub-issues of the Issue of ${key} were not readable`)
+  if (!held || Date.now() - Date.parse(held) < HOLD_MS) throw new Error(`The ${what} of the Issue of ${key} were not readable`)
 }
 export function releaseHold(ctx: SourceContext, key: string): void {
   if (ctx.state.get(CHAIN_KEYS.held(key))) ctx.state.set(CHAIN_KEYS.held(key), undefined)
 }
-export const unreadableText = (identifier: string, delegated = true) =>
-  `Could not read the sub-issues of ${identifier}; ${delegated ? 'write exactly "start" in this session' : 'mention the app again'} to retry.`
+export const unreadableText = (identifier: string, delegated = true, what = 'sub-issues') =>
+  `Could not read the ${what} of ${identifier}; ${delegated ? 'write exactly "start" in this session' : 'mention the app again'} to retry.`
+/** The Issue with every label; one whose labels stay unreadable for HOLD_MS is given up with a message, and an answered one at once. */
+export async function labelled(ctx: SourceContext, client: LinearClient, issue: Issue, key: string, session: string, delegated: boolean, signal: AbortSignal): Promise<Issue | undefined> {
+  const hold = `labels:${key}`
+  try {
+    const read = await client.withAllLabels(issue, signal)
+    releaseHold(ctx, hold)
+    return read
+  } catch (error) {
+    if (signal.aborted) throw error
+    if (ctx.state.get(CHAIN_KEYS.run(key))) return undefined
+    holdUnreadable(ctx, hold, 'labels')
+    await tell(client, session, `unreadable-labels:${key}`, { type: 'error', body: unreadableText(issue.identifier, delegated, 'labels') }, signal)
+    ctx.state.set(CHAIN_KEYS.run(key), issue.id)
+    releaseHold(ctx, hold)
+    return undefined
+  }
+}
 const closed = (state: { type: string } | null | undefined) => state?.type === 'completed' || state?.type === 'canceled'
 
 const someOpen = (children: SubIssues) => children.pageInfo.hasNextPage || children.nodes.some(child => !closed(child.state))

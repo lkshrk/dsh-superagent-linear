@@ -108,7 +108,7 @@ Each polling round runs these steps in order:
 
 1. Read new agent sessions since the session cursor.
 2. Read new prompt activities since the prompt cursor.
-3. Link pull requests and complete merged Issues for tickets that started on Linear.
+3. Link pull requests, complete merged Issues and show the progress of tickets that started on Linear.
 4. At most every 30 seconds: check re-delegated Issues, then the delegate and state of the Issues of those tickets.
 5. Advance active chains.
 
@@ -142,10 +142,14 @@ dsh-superagent's messages go back as activities in the session:
 | Message kind | Activity type |
 | --- | --- |
 | `acknowledgement` | `thought` |
-| `notice` | `thought` |
-| `reply` | `response` |
+| `notice` | `response`; dsh-superagent sends one when a ticket ended with its pull request |
+| `reply` | `response`, or `elicitation` when it asks a person something |
 
 Each activity id derives from the message id, so a retry never posts twice. A message to a session Linear no longer has is dropped.
+
+The Source also shows a ticket's progress in its session: its place in the queue, its start, a blocked or failed worker, its pull request, and the result of that pull request's CI. Each is sent once per change. [Session states](docs/linear-integration.md#session-states) lists the messages and what Linear shows.
+
+Some of this needs fields of a newer dsh-superagent. Without them the rest still works: a question goes out as a `response`, and the queue position or the CI result is left out.
 
 ### Repositories
 
@@ -168,7 +172,7 @@ An Issue often links its design as a Linear document. The Source reads the Issue
 
 Only the ticket's origin Trigger counts: the one that started the ticket. A link added to the description after the ticket started takes effect only for a new ticket.
 
-dsh-superagent lets the ticket's worker call the `linear` MCP server's `get_document` for exactly these documents, and for no other (see dsh-superagent's deployment docs). A split worker gets no `get_document`. An older dsh-superagent ignores the field.
+dsh-superagent lets the ticket's worker read exactly these documents, and no other, with the `linear` MCP server's `RetrieveEntities` (formerly `get_document`; see dsh-superagent's deployment docs). A split worker may read none. An older dsh-superagent ignores the field.
 
 Only the description counts. A link in the session's comment, in a prompt or in another comment gives the worker nothing: the description is the Issue's own text, and the list is taken once, when the Trigger is built. To let a worker read a document, link it in the description before delegating.
 
@@ -214,7 +218,7 @@ A new session on an Issue labelled `epic` (any case) that has no sub-issues gets
 Mode: split (plan this epic into sub-issues; no code)
 ```
 
-The worker sees `DSH_SUPERAGENT_LINEAR_MODE=split`. The Source does not create sub-issues itself. The worker creates them through the `linear` MCP server's `save_issue`, so workers need that MCP server. dsh-superagent gives `save_issue` only to a split worker, and only for sub-issues of that epic (see dsh-superagent's deployment docs).
+The worker sees `DSH_SUPERAGENT_LINEAR_MODE=split`. The Source does not create sub-issues itself. The worker creates them through the `linear` MCP server's `CreateIssue` (formerly `save_issue`), so workers need that MCP server. dsh-superagent gives it only to a split worker, and only for sub-issues of that epic (see dsh-superagent's deployment docs).
 
 ### Chain mode
 
@@ -277,7 +281,7 @@ The Source reports one health entry, `linear`. Its detail lists the round's coun
 | `Repo label names another repository on …` | Correct these Issues' `Repo` label or project, then delegate them again. |
 | `parent and sub-issues unreadable: n` | Context reads failed. The sessions are held; see below. A chain sub-issue whose context read failed is taken in without context. |
 | `sub-issue chains not advanced: n` | A chain or re-delegation read failed. It retries next round. |
-| `pull request links or Issue completions failing: n` | A follow-up failed. It retries each round for up to 24 hours after its first failure, then gives up with a log line. |
+| `pull request links, Issue completions or progress messages failing: n` | A follow-up failed. It retries each round (a progress message at intervals growing to 5 minutes) for up to 24 hours after its first failure, then gives up with a log line. |
 | `nobody can start or stop a sub-issue chain: …` | dsh-superagent is older than `e16b265` and has no `admits`. |
 | `n failed polls in a row; last: <error>` | Three rounds failed in a row, or a refused token or rate limit blocks every request. Health is `error`. When held sessions failed the round, the detail ends with `; parent and sub-issues unreadable: n`. |
 
@@ -294,7 +298,7 @@ Common causes:
 - **"The Linear app credential files are not readable; the next round tries again".** Check the paths and file permissions. There is no wait.
 - **"The Linear token endpoint was not reachable (…); the next round tries again".** A network error before Linear answered. There is no wait.
 - **"Linear's rate limit holds requests until …".** The app hit Linear's rate limit. Requests resume after the reset. Raise `pollSeconds`, or configure the webhook and then raise it.
-- **A session does nothing, and polls fail.** When the parent and sub-issues of a new session's Issue cannot be read, the Source cannot tell whether it is an epic. It holds the session, delegation or mention alike, for up to 10 minutes by failing the round, so the cursor stays put. A `start` prompt whose read fails is held the same way. After three rounds health is `error` with "last: Error: A Linear session or prompt was not taken in; the next round reads it again; parent and sub-issues unreadable: n". After 10 minutes the session gets an error activity and the cursor moves on. Its text says what to do: write exactly "start" in the session (a delegation), or mention the app again (a mention).
+- **A session does nothing, and polls fail.** When the parent and sub-issues of a new session's Issue cannot be read, the Source cannot tell whether it is an epic. It holds the session, delegation or mention alike, for up to 10 minutes by failing the round, so the cursor stays put. A `start` prompt whose read fails is held the same way. After three rounds health is `error` with "last: Error: A Linear session or prompt was not taken in; the next round reads it again; parent and sub-issues unreadable: n". After 10 minutes the session gets an error activity and the cursor moves on. Its text says what to do: write exactly "start" in the session (a delegation), or mention the app again (a mention). Labels that cannot be read, on an Issue with 20 or more of them, hold a session or prompt the same way.
 
 The log gets a "poll failed" line per failed round, except that a token wait or rate limit holding for many rounds logs it once. The health line is logged again only when its cause changes; for a token wait or rate limit, not as its minutes count down.
 

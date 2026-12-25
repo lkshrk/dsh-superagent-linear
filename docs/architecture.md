@@ -35,6 +35,7 @@ The plugin depends on the GitHub Source in two ways. It routes an Issue only to 
 | `src/index.ts` | Plugin entry. Registers the Source kind, starts the polling loop, and registers the webhook route when DSH offers the optional `webServer` service. |
 | `src/linear.ts` | The Source kind: config schema, panel fields, Policy, admission rows, Channel, execution environment. Also the polling round (`pollLinear`), Trigger builders, routing, pull request links and issue-close checks, and the loop (`watchLinear`). |
 | `src/linear-chain.ts` | Chain mode: starting runs, advancing chains, stopping them, answering prompts and mentions on epics, and detecting re-delegation. |
+| `src/linear-progress.ts` | Progress messages in a ticket's session: queued, started, blocked, pull request, CI. |
 | `src/linear-api.ts` | `LinearClient`: token handling, rate-limit hold, GraphQL operations, idempotent activity creation. |
 | `src/webhook.ts` | `handleWebhook` checks a delivery. `Waker` ends the loop's wait early. |
 | `src/types.ts` | The parts of dsh-superagent's Source interface the plugin uses, written out structurally. |
@@ -45,6 +46,7 @@ flowchart TB
   kind[linear.ts<br/>linearKind]
   loop[linear.ts<br/>watchLinear / pollLinear]
   chain[linear-chain.ts]
+  progress[linear-progress.ts]
   client[linear-api.ts<br/>LinearClient]
   hook[webhook.ts<br/>handleWebhook, Waker]
 
@@ -53,8 +55,10 @@ flowchart TB
   index --> hook
   hook -- wake --> loop
   loop --> chain
+  loop --> progress
   loop --> client
   chain --> client
+  progress --> client
   kind -- channel.send --> client
 ```
 
@@ -98,6 +102,7 @@ sequenceDiagram
     P->>H: receive(prompt Trigger), unless an epic answers it
   end
   P->>L: agentSessionUpdate (pull request links), issueUpdate (complete)
+  P->>L: agentActivityCreate (progress, once per change)
   P->>L: DelegatedIssues, issues (delegate, state), every 30 s
   P->>H: receive(undelegation stop), issueClosed
   P->>L: ChainRead per active epic, every 30 s
@@ -110,7 +115,7 @@ sequenceDiagram
 For each session after the cursor, the round:
 
 1. Skips sessions the chain opened itself, and sessions the app created.
-2. Routes the Issue to a repository (see [Routing](#routing)). A misrouted, unmapped or mislabelled Issue gets one `error` activity and is left out. The polls read 20 labels per Issue to stay within Linear's hourly complexity limit; an Issue that comes with 20 has all its labels read before it is routed, and is held for the next round when that fails.
+2. Routes the Issue to a repository (see [Routing](#routing)). A misrouted, unmapped or mislabelled Issue gets one `error` activity and is left out. The polls read 20 labels per Issue to stay within Linear's hourly complexity limit; an Issue that comes with 20 has all its labels read before it is routed, and is held for up to 10 minutes when that fails, then answered with an error.
 3. Posts the ephemeral "Received." thought once per session.
 4. Reads the Issue context (parent and up to 30 sub-issues) once per new Trigger.
 5. For an Issue with open sub-issues or an active chain: a person's delegation, without a comment from a person, starts a chain when `admits` lets that person; otherwise it gets the refusal. A person's mention gets the chain status. Nothing else follows.
@@ -186,17 +191,19 @@ All keys live in the Source context's state store.
 | `linear-sessions-cursor`, `linear-prompts-cursor` | Intake cursors. |
 | `linear-seen:<session or prompt>` | The session was answered, or the misrouted, unmapped or mislabelled session or prompt was refused. |
 | `linear-sessions-backlog`, `linear-prompts-backlog` | Where a read cut at the page limit continues. |
-| `linear-follow-failed:<ticket>:<what>` | First failure time and count of a pull request link or Issue completion. |
+| `linear-follow-failed:<ticket>:<what>` | First failure time and count of a pull request link, Issue completion or progress message. |
 | `linear-pruned` | The last pruning. |
 | `linear-linked:<session>:<url>` | The pull request link was added. |
 | `linear-completed:<ticket>` | The Issue was completed after a merge. |
 | `linear-followed-tickets` | Tickets whose pull requests are followed. |
+| `linear-stage-cursor` | Up to where ticket changes were read. |
+| `linear-progress` | Per open ticket, its stage, what its session shows, and the pull requests, commits and CI outcomes already announced, and when a failed message is tried again. |
 | `linear-delegation`, `linear-delegation-checked` | Delegate state per ticket and the last check time. |
 | `linear-closing-tickets` | Tickets whose Issue is watched for a close. |
 | `linear-chain:<epic>`, `linear-chains` | Chain records and the active list. |
 | `linear-chain-sessions` | Sessions the chain opened, kept 14 days. |
 | `linear-chain-run:<id>` | A session, prompt or history entry was handled by the chain logic. |
-| `linear-chain-held:<id>` | When a session or prompt with unreadable sub-issues was first held. |
+| `linear-chain-held:<id>` | When a session or prompt with unreadable sub-issues, or with `labels:<id>` unreadable labels, was first held. |
 | `linear-watched` | Issues the Source saw a session or ticket on, with Linear's creation time of the newest session read, kept 14 days. |
 | `linear-delegated-checked` | The last re-delegation check. |
 | `linear-redelegations` | Re-delegations of Issues without open sub-issues waiting to start, with the session opened for each. |
@@ -214,4 +221,5 @@ The kind uses these parts of dsh-superagent's Source interface:
 - `environment`: the variables listed in [Configuration](configuration.md#execution-environment).
 - `accountFields`: the three file paths. Only the panel and the plugin configuration may change them.
 - `admits`: optional, from dsh-superagent `e16b265`. Whether the Policy lists a person; it gates starting and stopping chains. Without it nobody can.
+- `tickets.changed`, `tickets.queue`, `meta.checks` on a pull request's Thread, and `question` on a message: optional. See [Session states](linear-integration.md#session-states).
 - `tickets.issueClosed`: optional. On a host without it, the Source does not watch Issues for closes.

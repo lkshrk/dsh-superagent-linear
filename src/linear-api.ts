@@ -118,7 +118,7 @@ export interface Undelegation { id: string; at: string; actor?: { id: string; na
 export interface Delegation { id: string; at: string; person?: { id: string; name?: string | null } }
 /** Items read after a time, oldest first; `next` is set when older items after that time are still unread. */
 export interface Read<T> { items: T[]; unreadable: number; next?: string }
-export interface ActivityContent { type: 'thought' | 'response' | 'error'; body: string }
+export interface ActivityContent { type: 'thought' | 'elicitation' | 'response' | 'error'; body: string }
 
 /** Which error paths a read can take part of its data with; the nodes they name come back null. */
 type PartialOk = (path: unknown[]) => boolean
@@ -255,9 +255,10 @@ export class LinearClient {
     }
     return { items: items.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)), unreadable, ...next ? { next } : {} }
   }
-  /** Publishes an activity once per `id`: a create that failed after Linear stored it is found again by its id. */
-  async activity(session: string, id: string, content: ActivityContent, ephemeral = false, signal?: AbortSignal): Promise<void> {
-    try { await this.request(CREATE_ACTIVITY, { input: { id, agentSessionId: session, content, ...ephemeral ? { ephemeral } : {} } }, signal) }
+  /** Publishes an activity once per `id`: a create that failed after Linear stored it is found again by its id. With `goesOn`, a response keeps the turn open. */
+  async activity(session: string, id: string, content: ActivityContent, ephemeral = false, signal?: AbortSignal, goesOn = false): Promise<void> {
+    const input = { id, agentSessionId: session, content, ...ephemeral ? { ephemeral } : {}, ...goesOn ? { signal: 'continue' } : {} }
+    try { await this.request(CREATE_ACTIVITY, { input }, signal) }
     catch (error) {
       if (error instanceof LinearError && error.gone) throw error
       const found = await this.request<{ agentActivity?: { id: string } | null }>(ACTIVITY, { id }, signal).catch(() => undefined)
