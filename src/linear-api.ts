@@ -39,10 +39,11 @@ export function stableUuid(seed: string): string {
 const User = z.looseObject({ id: z.string(), name: z.string().nullish() })
 const Team = z.looseObject({ id: z.string(), key: z.string() })
 const Creator = z.looseObject({ id: z.string(), app: z.boolean().nullish() })
+const Label = z.looseObject({ name: z.string(), parent: z.looseObject({ name: z.string() }).nullish() })
 const Issue = z.looseObject({ id: z.string(), identifier: z.string(), title: z.string(), description: z.string().nullish(), url: z.string(), team: Team,
   creator: Creator.nullish(),
   delegate: z.looseObject({ id: z.string() }).nullish(), project: z.looseObject({ id: z.string(), name: z.string().nullish() }).nullish(),
-  labels: z.looseObject({ nodes: z.array(z.looseObject({ name: z.string(), parent: z.looseObject({ name: z.string() }).nullish() })) }).nullish(), state: z.looseObject({ type: z.string() }).nullish() })
+  labels: z.looseObject({ nodes: z.array(Label) }).nullish(), state: z.looseObject({ type: z.string() }).nullish() })
 export const SessionSchema = z.looseObject({
   id: z.string(), createdAt: z.string(), url: z.string().nullish(), creator: User.nullish(), appUser: User.nullish(),
   comment: z.looseObject({ id: z.string(), body: z.string().nullish(), user: User.extend({ app: z.boolean().nullish() }).nullish(),
@@ -57,7 +58,11 @@ export type Prompt = z.infer<typeof PromptSchema>
 const PageInfo = z.looseObject({ hasNextPage: z.boolean(), endCursor: z.string().nullish() })
 const Page = z.looseObject({ nodes: z.array(z.unknown()), pageInfo: PageInfo })
 
-const ISSUE_FIELDS = 'id identifier title description url creator { id app } team { id key } delegate { id } project { id name } labels { nodes { name parent { name } } }'
+/** Linear multiplies a connection's cost by its page size, 50 by default; both polls read 25 Issues every round. */
+const LABELS_FIRST = 20
+const ISSUE_FIELDS = `id identifier title description url creator { id app } team { id key } delegate { id } project { id name } labels(first: ${LABELS_FIRST}) { nodes { name parent { name } } }`
+const ISSUE_LABELS = `query IssueLabels($id: String!, $after: String) { issue(id: $id) {
+  labels(first: 50, after: $after) { nodes { name parent { name } } pageInfo { hasNextPage endCursor } } } }`
 const SESSIONS = `query($after: String) { agentSessions(first: 25, after: $after, orderBy: createdAt) {
   nodes { id createdAt url creator { id name } appUser { id name } comment { id body user { id name app } botActor { type name } } issue { ${ISSUE_FIELDS} } }
   pageInfo { hasNextPage endCursor } } }`
@@ -327,7 +332,21 @@ export class LinearClient {
     return z.object({ issue: ChainSchema }).parse(await this.request(CHAIN_READ, { id: epic }, signal)).issue
   }
   async issue(id: string, signal?: AbortSignal): Promise<Issue> {
-    return z.object({ issue: Issue }).parse(await this.request(CHAIN_CHILD, { id }, signal)).issue
+    return await this.withAllLabels(z.object({ issue: Issue }).parse(await this.request(CHAIN_CHILD, { id }, signal)).issue, signal)
+  }
+  /** The issue with every label: one that came with a full page of them is read again, as its Repo label may be missing. */
+  async withAllLabels(issue: Issue, signal?: AbortSignal): Promise<Issue> {
+    if ((issue.labels?.nodes.length ?? 0) < LABELS_FIRST) return issue
+    const schema = z.object({ issue: z.object({ labels: z.object({ nodes: z.array(Label), pageInfo: PageInfo }) }) })
+    const nodes: z.infer<typeof Label>[] = []
+    let after: string | undefined
+    for (let pages = 0; pages < READ_PAGES; pages++) {
+      const { labels } = schema.parse(await this.request(ISSUE_LABELS, { id: issue.id, ...after ? { after } : {} }, signal)).issue
+      nodes.push(...labels.nodes)
+      if (!labels.pageInfo.hasNextPage) return { ...issue, labels: { nodes } }
+      after = labels.pageInfo.endCursor ?? undefined
+    }
+    throw new LinearError(`${issue.identifier} has too many labels to read`)
   }
   /** Opens a new agent session on the issue in the app's name; no delegation needed. */
   async createSession(issue: string, signal?: AbortSignal): Promise<{ id: string; url?: string | null; createdAt: string }> {

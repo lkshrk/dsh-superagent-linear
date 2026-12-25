@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { LinearClient, LinearError, READ_PAGES, stableUuid, type ActivityContent, type IssueContext, type IssueStatus, type Prompt, type Read, type Session, type Undelegation } from './linear-api.ts'
 import type { OutboundMessage, SourceContext, SourceKind, Trigger } from './types.ts'
 import { Waker } from './webhook.ts'
-import { CHAIN_KEYS, advanceChains, epicMention, epicPrompt, followDelegations, holdUnreadable, isEpic, mayControl, ownSession, refuseDelegation, releaseHold, startChain, unreadableText, watch } from './linear-chain.ts'
+import { CHAIN_KEYS, chainOf, advanceChains, epicMention, epicPrompt, followDelegations, holdUnreadable, isEpic, mayControl, ownSession, refuseDelegation, releaseHold, startChain, unreadableText, watch } from './linear-chain.ts'
 
 export const SOURCE = 'linear'
 export const HEALTH = 'linear'
@@ -369,11 +369,11 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
   for (const session of sessions.items) {
     if (signal.aborted) throw new Error('The Linear Source stopped during the read')
     if (ownSession(ctx, session.id)) continue
-    const found = sessionTrigger(session, viewer)
-    if (!found) continue
-    const where = route(found)
-    const trigger = placed(ctx, found, where.kind === 'served' ? where.repository : undefined)
+    if (!session.issue || !sessionTrigger(session, viewer)) continue
     try {
+      const found = sessionTrigger({ ...session, issue: await client.withAllLabels(session.issue, signal) }, viewer)!
+      const where = route(found)
+      const trigger = placed(ctx, found, where.kind === 'served' ? where.repository : undefined)
       if (where.kind === 'unmapped' || where.kind === 'misrouted' || where.kind === 'mislabelled') {
         // Known from here on, so that delegating the Issue again is noticed once its label is right.
         if (where.kind === 'mislabelled') watch(ctx, String(found.meta.issue), session.id, session.createdAt)
@@ -431,7 +431,7 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
     if (signal.aborted) throw new Error('The Linear Source stopped during the read')
     const issueId = prompt.agentSession.issue?.id
     const open = issueId ? openTicketOf(issueId) : undefined
-    const found = promptTrigger(prompt, viewer, !open)
+    let found = promptTrigger(prompt, viewer, !open)
     if (!found) continue
     // The newest prompt is read again every round: one answered here must not reach a later ticket, one a ticket took in must not start a chain.
     if (open ? ctx.state.get(CHAIN_KEYS.run(prompt.id)) || ctx.state.get(KEYS.seen(prompt.id)) : ctx.triggers.get(found.id)) continue
@@ -442,6 +442,10 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
         const { team, teamKey } = open.origin.meta
         trigger = placed(ctx, { ...found, meta: { ...found.meta, team, teamKey } }, open.ticket.execution?.repository ?? repositoryMeta(open.origin))
       } else {
+        // A running chain can be stopped from its session wherever its epic belongs by now.
+        if (chainOf(ctx, issueId!)?.status === 'running' && await epicPrompt(ctx, client, prompt, found, viewer, config.chainParallel, signal)) continue
+        const issue = await client.withAllLabels(prompt.agentSession.issue!, signal)
+        found = promptTrigger({ ...prompt, agentSession: { ...prompt.agentSession, issue } }, viewer, true)!
         const where = route(found)
         if (where.kind === 'misrouted' || where.kind === 'unmapped' || where.kind === 'mislabelled') {
           note(round[where.kind], String(found.meta.identifier))
@@ -469,7 +473,7 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
   return round
 }
 
-const note = (list: string[], item: string) => { if (!list.includes(item)) list.push(item) }
+export const note = (list: string[], item: string) => { if (!list.includes(item)) list.push(item) }
 /** Says once, in the session, why a session or prompt was not taken in; `key` is the session or prompt it answers. */
 async function refuse(ctx: SourceContext, client: LinearClient, key: string, session: string, trigger: Trigger, route: Extract<Route, { kind: 'unmapped' | 'misrouted' | 'mislabelled' }>,
   signal: AbortSignal): Promise<void> {

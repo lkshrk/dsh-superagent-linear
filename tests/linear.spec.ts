@@ -489,6 +489,39 @@ describe('polling', () => {
       expect(refusals()).toHaveLength(2)
     })
 
+    it('asks both polls for at most 20 labels with their group, and checks every label of an Issue with more', async () => {
+      const teams = [{ key: 'WEB', repository: 'acme/widgets' }]
+      const names = [...Array.from({ length: 49 }, (_, n) => `l${n}`), 'x', 'Repo/other']
+      const labelled = (n: number, labels: string[]) => ({ ...issue(TEAM, n), labels: { nodes: labels.map(labelNode) } })
+      const many = labelled(1, names.slice(0, 20)), fits = labelled(2, names.slice(0, 19))
+      let down = true
+      const reads: unknown[] = []
+      const stub = linear({ agentSessions: () => ({ agentSessions: page([session('s1', '2026-11-12T10:01:00.000Z', { issue: many }), session('s2', '2026-11-12T10:02:00.000Z', { issue: fits })]) }),
+        agentActivities: () => ({ agentActivities: page([prompt('a1', '2026-11-12T10:04:00.000Z', { agentSession: { id: 's1', issue: many } })]) }),
+        agentActivityCreate: () => ({ agentActivityCreate: { success: true } }),
+        IssueLabels: variables => {
+          reads.push(variables)
+          if (down) throw new Error('Internal error')
+          const start = Number(variables.after ?? 0)
+          return { issue: { labels: { nodes: names.slice(start, start + 50).map(labelNode), pageInfo: { hasNextPage: start + 50 < names.length, endCursor: String(start + 50) } } } }
+        } })
+      const h = context()
+      h.state.set(KEYS.sessions, T0); h.state.set(KEYS.prompts, T0)
+      await expect(pollLinear(h.ctx, stub.client, config({ teams }), signal())).rejects.toThrow('not taken in')
+      expect(h.received.map(trigger => trigger.id)).toEqual(['linear:session:s2'])
+      expect([h.state.get(KEYS.sessions), h.state.get(KEYS.prompts)]).toEqual([T0, T0])
+      down = false
+      reads.length = 0
+      const round = await pollLinear(h.ctx, stub.client, config({ teams }), signal())
+      expect(round.mislabelled).toEqual(['WEB-1'])
+      expect(h.received.filter(trigger => trigger.meta.issue === 'issue-1')).toEqual([])
+      expect(reads).toEqual([{ id: 'issue-1' }, { id: 'issue-1', after: '50' }, { id: 'issue-1' }, { id: 'issue-1', after: '50' }])
+      const polls = stub.calls.flatMap(call => call.query && /agent(Sessions|Activities)\(first/.test(call.query) ? [call.query] : [])
+      expect(stub.calls.find(call => call.query?.includes('IssueLabels'))!.query).toContain('nodes { name parent { name } } pageInfo { hasNextPage endCursor }')
+      expect(polls).toHaveLength(4)
+      for (const query of polls) expect(query).toContain('labels(first: 20) { nodes { name parent { name } } }')
+    })
+
     it('names a project whose repository is not listed in health, and leaves its Issues out', async () => {
       const { received, round } = await take([{ key: 'WEB', repository: 'acme/widgets', projects: [{ name: 'Lab', repository: 'acme/lab' }] }],
         [session('s1', '2026-11-12T10:01:00.000Z', { issue: inProject(1, { id: 'p-l', name: 'lab' }) })])
@@ -1148,6 +1181,14 @@ it('makes a configured team Linear does not know a health error', async () => {
     { id: '', key: 'NOPE', repository: 'acme/widgets', enabled: true }] }))
   expect(health).toMatchObject({ state: 'error', detail: expect.stringContaining('teams NOPE not found in Linear') })
 })
+it('lists the Issues whose Repo label names another repository in health', async () => {
+  const labelled = { ...issue(), labels: { nodes: [labelNode('Repo/other')] } }
+  const stub = linear({ agentSessions: () => ({ agentSessions: page([session('s1', '2026-11-12T10:01:00.000Z', { issue: labelled })]) }),
+    agentActivities: () => ({ agentActivities: page([]) }), agentActivityCreate: () => ({ agentActivityCreate: { success: true } }) })
+  const { health, received } = await healthOf(stub, config({ teams: [{ id: '', key: 'WEB', repository: 'acme/widgets', enabled: true }] }))
+  expect(received).toEqual([])
+  expect(health).toMatchObject({ state: 'ready', detail: expect.stringContaining('; Repo label names another repository on WEB-1') })
+})
 it('keeps taking sessions in when the team list cannot be read, and says the teams are unverified', async () => {
   const stub = linear({ 'teams(': () => ({}), agentSessions: () => ({ agentSessions: page([session('s1', '2026-11-12T10:01:00.000Z')]) }),
     agentActivities: () => ({ agentActivities: page([]) }), agentActivityCreate: () => ({ agentActivityCreate: { success: true } }) })
@@ -1690,6 +1731,38 @@ describe('chain', () => {
     expect(w.received).toEqual([])
   })
 
+  it('stops the chain from its session after the epic\'s Repo label or team changed, and still starts none there', async () => {
+    for (const change of [{ labels: { nodes: [labelNode('Repo/other')] } }, { team: { id: 'team-x', key: 'ELSE' } }]) {
+      const w = world()
+      w.epic(); w.kid(2)
+      w.delegate('es1')
+      await w.round()
+      const moved = { ...chainSession('x', w.epics.get('epic-1')!, T0).issue!, ...change }
+      w.prompt('p1', 'epic-1', { signal: 'stop', content: { body: '' }, agentSession: { id: 'es1', issue: moved } })
+      await w.round()
+      expect(w.record()).toMatchObject({ status: 'stopped', reason: 'stop requested in Linear' })
+      expect(w.received.at(-1)).toMatchObject({ id: 'linear:chain-stop:es1:kid-2', meta: { signal: 'stop' } })
+      w.prompt('p2', 'epic-1', { content: { body: 'start' }, agentSession: { id: 'es1', issue: moved } })
+      await w.round()
+      expect(w.record()).toMatchObject({ run: 'es1', status: 'stopped' })
+    }
+  })
+
+  it('does not pass a refused prompt, nor a refused stop, on to the ticket the Issue gets later', async () => {
+    for (const signal of [undefined, 'stop']) {
+      const w = world()
+      w.epic().labels = ['Repo/other']
+      const wrong = { ...chainSession('x', w.epics.get('epic-1')!, T0).issue!, labels: { nodes: [labelNode('Repo/other')] } }
+      w.prompt('p1', 'epic-1', { ...signal ? { signal } : {}, content: { body: 'go on' }, agentSession: { id: 'es1', issue: wrong } })
+      expect((await w.round()).mislabelled).toEqual(['WEB-10'])
+      const origin = sessionTrigger(chainSession('es2', w.epics.get('epic-1')!, T0), VIEWER)!
+      await w.ctx.receive(origin)
+      w.tickets.push({ id: 't-own', origin: { triggerId: origin.id, triggerIds: [origin.id] } })
+      await w.round()
+      expect(w.received.map(trigger => trigger.id)).toEqual([origin.id])
+    }
+  })
+
   it('starts a refused Issue once it is delegated again with its Repo label corrected, and refuses it again otherwise', async () => {
     const refusals = (w: ReturnType<typeof world>) => w.activities.filter(activity => activity.body.startsWith('Not taken in: the Repo label of WEB-10 names other')).map(activity => activity.session)
     for (const kids of [1, 0]) {
@@ -1699,17 +1772,18 @@ describe('chain', () => {
       epic.labels = ['Repo/other']
       const again = async (change: string) => {
         w.redelegate(change)
-        await w.round()
+        const first = await w.round()
         const pending = w.state.get(CHAIN_KEYS.redelegations) as Record<string, { at: string }> | undefined
         if (pending) w.state.set(CHAIN_KEYS.redelegations, { 'epic-1': { ...pending['epic-1'], at: new Date(Date.now() - DELEGATION_GRACE_MS).toISOString() } })
-        await w.round()
+        const second = await w.round()
+        return [...first.mislabelled, ...second.mislabelled]
       }
       w.delegate('es1', 'epic-1', undefined, { createdAt: new Date(Date.now() + 1000).toISOString(), issue: { ...chainSession('x', epic, T0).issue!, labels: { nodes: epic.labels.map(labelNode) } } })
       await again('h1')
       expect(refusals(w)).toEqual(['es1'])
       w.state.set(CHAIN_KEYS.watched, { 'epic-1': { ...(w.state.get(CHAIN_KEYS.watched) as Record<string, object>)['epic-1'], sessionAt: T0 } })
       w.sessions.length = 0
-      await again('h2')
+      expect(await again('h2')).toEqual(['WEB-10'])
       expect(refusals(w)).toEqual(['es1', 'es1'])
       expect(w.received).toEqual([])
       epic.labels = []
