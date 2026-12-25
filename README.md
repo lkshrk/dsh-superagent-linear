@@ -124,7 +124,7 @@ A signed webhook delivery ends the wait between rounds early. See [Webhook](#web
 | --- | --- |
 | `linear:session:<session id>` | A person's new session: a delegation or a mention. |
 | `linear:prompt:<activity id>` | A person's prompt in a session. |
-| `linear:delegation:<history id>` | A person delegated an Issue without sub-issues to the app again, and Linear reused its old session. |
+| `linear:delegation:<history id>` | A person delegated an Issue without open sub-issues to the app again, and Linear reused its old session. |
 | `linear:undelegated:<history id>` | The app was removed as the delegate of an Issue with an open ticket. Without a matching history entry the id is `linear:undelegated:<ticket id>:<time observed>`. |
 | `linear:chain:<run>:<sub-issue id>` | A chain started a sub-issue. |
 | `linear:chain-stop:<run>:<sub-issue id>` | A chain stopped while the sub-issue was started. |
@@ -183,11 +183,11 @@ So a chain's sub-issues that a split worker created can name the epic's document
 
 ### Re-delegation
 
-Linear opens a session only on an Issue's first delegation and reuses it afterwards. When a person delegates an Issue without sub-issues to the app again, the Source finds the delegation in the Issue's history and starts a run like a first delegation: a new app session on the Issue, "Received.", and a Trigger with the Issue's subject and description. It waits 60 seconds first, and starts nothing when a session for that delegation arrived meanwhile; both times are Linear's. A re-delegation made while an earlier ticket of the Issue is still open, such as undelegating and delegating again to restart, waits until that ticket ended and then starts one run, unless the Issue was completed or canceled by then; a session already opened for it then says so. Like a first delegation, a re-delegation that did not wait still starts on a completed or canceled Issue. It starts nothing when the Issue routes to no served repository, or when it is no longer delegated to the app. A person not on the Linear Source's allowed list gets the refusal in the Issue's known session, if the Source knows one. A delegation by an automation, an integration or an app starts nothing, and neither does one made before the Source's first check.
+Linear opens a session only on an Issue's first delegation and reuses it afterwards. When a person delegates an Issue without open sub-issues to the app again, the Source finds the delegation in the Issue's history and starts a run like a first delegation: a new app session on the Issue, "Received.", and a Trigger with the Issue's subject and description. It waits 60 seconds first, and starts nothing when a session for that delegation arrived meanwhile; both times are Linear's. A re-delegation made while an earlier ticket of the Issue is still open, such as undelegating and delegating again to restart, waits until that ticket ended and then starts one run, unless the Issue was completed or canceled by then; a session already opened for it then says so. Like a first delegation, a re-delegation that did not wait still starts on a completed or canceled Issue. It starts nothing when the Issue routes to no served repository, or when it is no longer delegated to the app. A person not on the Linear Source's allowed list gets the refusal in the Issue's known session, if the Source knows one. A delegation by an automation, an integration or an app starts nothing, and neither does one made before the Source's first check.
 
-The Issue's sub-issues are read before the Trigger. When that read fails, the start is retried on the next check in the same session. When the Issue has sub-issues by then, its session says so instead. When the Issue moved to a team or project this deployment does not serve after its session was opened, the session gets an `error` activity. A start that keeps failing is given up 24 hours after the delegation, with a log line.
+The Issue's sub-issues are read before the Trigger. When that read fails, the start is retried on the next check in the same session. When the Issue has open sub-issues by then, its session says so instead. When the Issue moved to a team or project this deployment does not serve after its session was opened, the session gets an `error` activity. A start that keeps failing is given up 24 hours after the delegation, with a log line.
 
-Re-delegating an epic whose sub-issues are all closed starts nothing; its known session says so.
+Re-delegating a completed or canceled Issue whose sub-issues are all closed too starts nothing; its known session says so.
 
 ### Stop and undelegation
 
@@ -203,7 +203,7 @@ While a ticket that started on Linear is open, the Source checks its Issue's del
 
 ## Epics
 
-The Source treats an Issue with sub-issues as an epic. The `epic` label matters for split mode and for answering prompts.
+The Source treats an Issue with open sub-issues as an epic, and keeps doing so until its chain ended. An Issue whose sub-issues were all closed before a chain started is an ordinary one: a delegation, mention or prompt works on the Issue itself, and the Source does not complete it for its sub-issues. The `epic` label matters for split mode and for answering prompts.
 
 ### Split mode
 
@@ -217,7 +217,7 @@ The worker sees `DSH_SUPERAGENT_LINEAR_MODE=split`. The Source does not create s
 
 ### Chain mode
 
-A person delegates an Issue with sub-issues to the app. The Issue never gets a worker of its own. A chain starts instead:
+A person delegates an Issue with open sub-issues to the app. The Issue never gets a worker of its own. A chain starts instead:
 
 1. The epic's session gets a plan listing the sub-issues.
 2. The Source opens an app session on each ready sub-issue and takes it in as a chain Trigger from the person who delegated the epic. A sub-issue is ready when each of its `blocks` blockers is completed or canceled.

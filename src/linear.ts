@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { LinearClient, LinearError, READ_PAGES, stableUuid, type ActivityContent, type IssueContext, type IssueStatus, type Prompt, type Read, type Session, type Undelegation } from './linear-api.ts'
 import type { OutboundMessage, SourceContext, SourceKind, Trigger } from './types.ts'
 import { Waker } from './webhook.ts'
-import { CHAIN_KEYS, advanceChains, epicMention, epicPrompt, followDelegations, holdUnreadable, mayControl, ownSession, refuseDelegation, releaseHold, startChain, unreadableText, watch } from './linear-chain.ts'
+import { CHAIN_KEYS, advanceChains, epicMention, epicPrompt, followDelegations, holdUnreadable, isEpic, mayControl, ownSession, refuseDelegation, releaseHold, startChain, unreadableText, watch } from './linear-chain.ts'
 
 export const SOURCE = 'linear'
 export const HEALTH = 'linear'
@@ -385,8 +385,7 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
         ? await client.issueContext(String(trigger.meta.issue), signal).catch((error: unknown) => { if (signal.aborted) throw error; round.contextFailed++; return undefined })
         : undefined
       if (context) releaseHold(ctx, session.id)
-      // An Issue with sub-issues is worked through them; it never gets a worker of its own.
-      if (context?.children.nodes.length) {
+      if (context && isEpic(ctx, String(trigger.meta.issue), context)) {
         const delegation = found.human && session.issue?.delegate?.id === viewer && !personComment(session, viewer)
         if (delegation && mayControl(ctx, found.actor.id)) {
           await startChain(ctx, client, session, context, viewer, config.chainParallel, signal)

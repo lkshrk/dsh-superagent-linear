@@ -56,7 +56,7 @@ function linear(handlers: Record<string, (variables: Record<string, unknown>) =>
     if (query.includes('viewer') && !operation) return Response.json({ data: { viewer: { id: VIEWER } } })
     if (query.includes('teams(') && !operation) return Response.json({ data: { teams: page(Object.entries(KEYS_OF).map(([id, key]) => ({ id, key }))) } })
     if (query.includes('IssueContext') && !operation) return Response.json({ data: { issue: { parent: null, children: { nodes: [], pageInfo: { hasNextPage: false } } } } })
-    if (query.includes('EpicCheck') && !operation) return Response.json({ data: { issue: { children: { nodes: [] } } } })
+    if (query.includes('EpicCheck') && !operation) return Response.json({ data: { issue: { children: page([]) } } })
     if (query.includes('teams(') && operation === 'teams(') return Response.json({ errors: [{ message: 'Internal error' }] })
     if (!operation) return Response.json({ errors: [{ message: `unexpected ${query.slice(0, 40)}` }] })
     try { return Response.json({ data: handlers[operation]!(variables) }) }
@@ -1413,7 +1413,7 @@ describe('chain', () => {
           ...parent.creator ? { creator: parent.creator } : {} } : null,
           children: { nodes: [], pageInfo: { hasNextPage: false } } } }
       },
-      EpicCheck: variables => ({ issue: { children: { nodes: kidsOf(String(variables.id)).map(kid => ({ id: kid.id })) } } }),
+      EpicCheck: variables => ({ issue: { children: page(kidsOf(String(variables.id)).map(kid => ({ state: { type: kid.state } }))) } }),
       ChainRead: variables => {
         failing('ChainRead')
         const epic = epics.get(String(variables.id))!
@@ -1625,7 +1625,37 @@ describe('chain', () => {
     expect(w.received.filter(trigger => trigger.meta.kind === 'prompt')).toEqual([])
   })
 
-  it('restarts a stopped chain from a prompt on the delegated epic, skipping done children, and starts none from a stop or with all children closed', async () => {
+  it('takes an Issue whose sub-issues were all closed before the run in as an ordinary one, and does not complete it', async () => {
+    for (const fields of [{}, { comment: said('c1', '@dsh please finish this') }]) {
+      const w = world()
+      w.epic(); w.kid(2, { state: 'completed' }); w.kid(3, { state: 'canceled' })
+      w.delegate('es1', 'epic-1', undefined, fields)
+      await w.round(); await w.round()
+      expect([...new Set(w.received.map(trigger => trigger.id))]).toEqual(['linear:session:es1'])
+      expect(w.received[0]!.text).toContain('Sub-issues: WEB-2 (done), WEB-3 (canceled)')
+      expect(w.record()).toBeUndefined()
+      expect(w.completed).toEqual([])
+      w.prompt('p1', 'epic-1')
+      await w.round()
+      expect(w.received.at(-1)!.id).toBe('linear:prompt:p1')
+      expect(w.activities.map(activity => activity.body)).toEqual(['Received.'])
+    }
+  })
+
+  it('leaves an epic to its chain until the chain completed it, also once every sub-issue is closed', async () => {
+    const w = world()
+    w.epic(); w.kid(2)
+    w.delegate('es1')
+    await w.round()
+    w.close(2)
+    w.delegate('es2', 'epic-1', undefined, { comment: said('c1', '@dsh status?') })
+    w.prompt('p1', 'epic-1')
+    await w.round()
+    expect(w.received.map(trigger => trigger.id)).toEqual(['linear:chain:es1:kid-2'])
+    expect(w.completed).toEqual(['epic-1'])
+  })
+
+  it('restarts a stopped chain from a prompt on the delegated epic, skipping done children, and starts none from a stop', async () => {
     const w = world()
     w.epic(); w.kid(2); w.kid(3)
     w.delegate('es1')
@@ -1639,13 +1669,6 @@ describe('chain', () => {
     await w.round()
     expect(w.record()).toMatchObject({ run: 'p2', status: 'running' })
     expect(w.chainTriggers().map(trigger => trigger.id)).toEqual(['linear:chain:es1:kid-2', 'linear:chain:es1:kid-3', 'linear:chain:p2:kid-3'])
-    const closedKids = world()
-    closedKids.epic(); closedKids.kid(2, { state: 'completed' })
-    closedKids.prompt('p1', 'epic-1')
-    await closedKids.round()
-    expect(closedKids.record()).toBeUndefined()
-    expect(closedKids.received).toEqual([])
-    expect(closedKids.activities.at(-1)!.body).toMatch(/^Not working on WEB-10\./)
   })
 
   it('stops the chain on a stop signal: running children get a stop Trigger, the epic\'s session the reason, nothing more starts', async () => {
@@ -2181,7 +2204,7 @@ describe('chain', () => {
     closedKids.epic(); closedKids.kid(2, { state: 'completed' })
     closedKids.prompt('p1', 'epic-1', { content: { body: 'start' } })
     await closedKids.round()
-    expect(closedKids.received).toEqual([])
+    expect(closedKids.received.map(trigger => trigger.meta.kind)).toEqual(['prompt'])
     expect(closedKids.stub.calls.filter(call => call.query?.includes('EpicCheck'))).toHaveLength(0)
   })
 
@@ -2350,9 +2373,9 @@ describe('chain', () => {
       expect(w.historyReads).toEqual(['epic-1'])
     })
 
-    it('starts nothing on an Issue whose sub-issues are all closed, and says so once in its known session', async () => {
+    it('starts nothing on a closed Issue whose sub-issues are all closed, and says so once in its known session', async () => {
       const w = await stoppedChain()
-      w.close(2); w.close(3)
+      w.close(2); w.close(3); w.epics.get('epic-1')!.state = 'completed'
       w.redelegate('h1')
       await w.round()
       settle(w)
@@ -2504,6 +2527,18 @@ describe('chain', () => {
           expect(delegations(w)).toHaveLength(1)
           expect(w.state.get(CHAIN_KEYS.redelegations)).toBeUndefined()
         }
+      })
+
+      it('starts a run on an open Issue whose sub-issues are all closed', async () => {
+        const w = leafWorld()
+        w.kid(7, { epic: 'leaf-1', state: 'completed' })
+        w.redelegate('h1', undefined, 'leaf-1')
+        await w.round()
+        ripen(w)
+        await w.round()
+        expect(delegations(w).map(trigger => trigger.id)).toEqual(['linear:delegation:h1'])
+        expect(w.record('leaf-1')).toBeUndefined()
+        expect(w.completed).toEqual([])
       })
 
       it('leaves a delegation that opened a session of its own to that session', async () => {
@@ -2695,7 +2730,7 @@ describe('chain', () => {
         await grown.round(); await grown.round()
         expect(delegations(grown)).toEqual([])
         expect(grown.activities.filter(activity => activity.session === 'cs-1').map(activity => activity.body)).toEqual(['Received.',
-          'Not started: WEB-30 has sub-issues now. Delegate it to the app again to work through them.'])
+          'Not started: WEB-30 has open sub-issues now. Delegate it to the app again to work through them.'])
         expect(grown.state.get(CHAIN_KEYS.redelegations)).toBeUndefined()
       })
 

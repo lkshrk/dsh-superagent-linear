@@ -87,7 +87,7 @@ sequenceDiagram
   loop each new session
     P->>L: agentActivityCreate "Received." (ephemeral)
     P->>L: IssueContext (parent, sub-issues)
-    alt Issue has sub-issues
+    alt Issue has open sub-issues or an active chain
       P->>L: start chain or answer with status
     else
       P->>H: receive(session Trigger)
@@ -113,7 +113,7 @@ For each session after the cursor, the round:
 2. Routes the Issue to a repository (see [Routing](#routing)). A misrouted or unmapped Issue gets one `error` activity and is left out.
 3. Posts the ephemeral "Received." thought once per session.
 4. Reads the Issue context (parent and up to 30 sub-issues) once per new Trigger.
-5. For an Issue with sub-issues: a person's delegation, without a comment from a person, starts a chain when `admits` lets that person; otherwise it gets the refusal. A person's mention gets the chain status. Nothing else follows.
+5. For an Issue with open sub-issues or an active chain: a person's delegation, without a comment from a person, starts a chain when `admits` lets that person; otherwise it gets the refusal. A person's mention gets the chain status. Nothing else follows.
 6. For a new session whose context could not be read: holds it for up to 10 minutes by failing its take-in, then posts an error and drops it. Unknown sub-issues could make the Issue an epic, which never gets a worker of its own.
 7. Otherwise adds the context header, applies split mode, and calls `receive`.
 
@@ -198,7 +198,7 @@ All keys live in the Source context's state store.
 | `linear-chain-held:<id>` | When a session or prompt with unreadable sub-issues was first held. |
 | `linear-watched` | Issues the Source saw a session or ticket on, with Linear's creation time of the newest session read, kept 14 days. |
 | `linear-delegated-checked` | The last re-delegation check. |
-| `linear-redelegations` | Re-delegations of Issues without sub-issues waiting to start, with the session opened for each. |
+| `linear-redelegations` | Re-delegations of Issues without open sub-issues waiting to start, with the session opened for each. |
 
 Once an hour, the round drops `linear-seen:`, `linear-chain-run:`, `linear-completed:`, `linear-chain-held:`, `linear-follow-failed:` and `linear-linked:` markers older than 14 days. Markers of tickets still followed are kept. A marker stored without a time gets the current time and ages from then. Pruning needs a host whose state store lists keys (`state.keys`).
 

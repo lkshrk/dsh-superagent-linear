@@ -1,5 +1,5 @@
-/** Chains: a person's session on an Issue with sub-issues works through them, each in a session of its own, in the order their `blocks` relations allow. */
-import { LinearError, stableUuid, type ActivityContent, type Chain, type Issue, type IssueContext, type IssueStatus, type LinearClient, type Prompt, type Session } from './linear-api.ts'
+/** Chains: a person's session on an Issue with open sub-issues works through them, each in a session of its own, in the order their `blocks` relations allow. */
+import { LinearError, stableUuid, type ActivityContent, type Chain, type Issue, type IssueContext, type IssueStatus, type LinearClient, type Prompt, type Session, type SubIssues } from './linear-api.ts'
 import { CLOSE_HORIZON_MS, KEYS, SOURCE, channel, issueText, meta, placed, routeOf, threadOf, withContext, withMode, withParentDocuments, type LinearConfig, type Round } from './linear.ts'
 import type { SourceContext, Ticket, Trigger } from './types.ts'
 
@@ -13,7 +13,7 @@ export const CHAIN_KEYS = {
   delegated: 'linear-delegated-checked',
   redelegations: 'linear-redelegations',
 }
-/** How long a re-delegated Issue without sub-issues waits for a session Linear may open for the delegation itself. */
+/** How long a re-delegated Issue without open sub-issues waits for a session Linear may open for the delegation itself. */
 export const DELEGATION_GRACE_MS = 60_000
 /** How long after its delegation a start that keeps failing is retried. */
 export const REDELEGATION_GIVE_UP_MS = 24 * 3600_000
@@ -69,6 +69,10 @@ export function releaseHold(ctx: SourceContext, key: string): void {
 export const unreadableText = (identifier: string, delegated = true) =>
   `Could not read the sub-issues of ${identifier}; ${delegated ? 'write exactly "start" in this session' : 'mention the app again'} to retry.`
 const closed = (state: { type: string } | null | undefined) => state?.type === 'completed' || state?.type === 'canceled'
+
+const someOpen = (children: SubIssues) => children.pageInfo.hasNextPage || children.nodes.some(child => !closed(child.state))
+/** Whether an Issue is worked through its sub-issues: it has open ones, or its chain has yet to complete it. */
+export const isEpic = (ctx: SourceContext, issue: string, context: IssueContext) => someOpen(context.children) || active(ctx).includes(issue)
 
 interface Start { run: string; session: string; issue: Issue; delegator: { id: string; name?: string | null }; delegation?: boolean }
 /** Starts a fresh run, replacing any earlier one; the children that run started and are still busy carry over. Idempotent per `run`. */
@@ -130,15 +134,18 @@ export async function epicPrompt(ctx: SourceContext, client: LinearClient, promp
       return true
     }
     releaseHold(ctx, prompt.id)
-    if (context.children.nodes.some(child => !closed(child.state))) {
+    if (someOpen(context.children)) {
       await startRun(ctx, client, { run: prompt.id, session: prompt.agentSession.id, issue: prompt.agentSession.issue!, delegator: prompt.user! },
         context, viewer, parallel, signal)
       return true
     }
   }
   const labels = Array.isArray(trigger.meta.labels) ? trigger.meta.labels : []
-  if (!record && !labels.some(label => String(label).toLowerCase() === 'epic')
-    && !(context ? context.children.nodes.length > 0 : await client.hasChildren(epic, signal))) return false
+  if (!active(ctx).includes(epic)) {
+    const children = context?.children ?? await client.subIssues(epic, signal)
+    const toSplit = !children.nodes.length && labels.some(label => String(label).toLowerCase() === 'epic')
+    if (!someOpen(children) && !toSplit) return false
+  }
   const control = stop ? record?.status === 'running' : isStart(prompt)
   if (control && allowed && stop) {
     await stopChain(ctx, client, epic, record!, 'stop requested in Linear', { id: trigger.actor.id }, signal)
@@ -161,7 +168,7 @@ export async function refuseDelegation(ctx: SourceContext, client: LinearClient,
   await tell(client, session.id, `chain-refused:${session.id}`, { type: 'thought', body: refusedText(ctx) }, signal)
   ctx.state.set(CHAIN_KEYS.run(session.id), session.issue!.id)
 }
-/** Answers a mention on an Issue with sub-issues: only a delegation starts a chain. */
+/** Answers a mention on an epic: only a delegation starts a chain. */
 export async function epicMention(ctx: SourceContext, client: LinearClient, session: Session, signal: AbortSignal): Promise<void> {
   const issue = session.issue!
   await client.activity(session.id, stableUuid(`epic-mention:${session.id}`),
@@ -421,7 +428,7 @@ function prune(ctx: SourceContext): void {
 /**
  * Handles each Issue a person delegated to the app since the last check, read in one query, when no chain or ticket of its own runs:
  * Linear reuses the Issue's session then, so no new one arrives. One with open sub-issues the Source saw before or has a chain for
- * starts a chain; one without sub-issues starts a run after DELEGATION_GRACE_MS. The check time moves only once every candidate was handled.
+ * starts a chain; one without open sub-issues starts a run after DELEGATION_GRACE_MS. The check time moves only once every candidate was handled.
  */
 export async function followDelegations(ctx: SourceContext, client: LinearClient, config: LinearConfig, viewer: string, round: Round, signal: AbortSignal,
   sessionsTaken = true): Promise<void> {
@@ -448,14 +455,15 @@ export async function followDelegations(ctx: SourceContext, client: LinearClient
 }
 async function redelegated(ctx: SourceContext, client: LinearClient, issue: string, viewer: string, since: string, parallel: number, known: boolean,
   signal: AbortSignal): Promise<void> {
-  // An Issue the Source never knew, or one with an open ticket, can only start a run without sub-issues, so its history is read only then.
+  // An Issue the Source never knew, or one with an open ticket, can only start a run without open sub-issues, so its history is read only then.
   let context = known ? undefined : await client.issueContext(issue, signal)
-  if (context?.children.nodes.length) return
+  if (context && someOpen(context.children)) return
   const change = await client.delegation(issue, viewer, since, signal)
   if (!change?.person || ctx.state.get(CHAIN_KEYS.run(change.id))) return
   context ??= await client.issueContext(issue, signal)
   const session = chainOf(ctx, issue)?.session || watches(ctx)[issue]?.session || ''
-  if (!context.children.nodes.length) {
+  const details = context.children.nodes.length ? await client.issue(issue, signal) : undefined
+  if (!details || (!someOpen(context.children) && !closed(details.state))) {
     if (mayControl(ctx, change.person.id)) pend(ctx, issue, { change: change.id, at: change.at, person: change.person })
     else {
       await tell(client, session, `delegation-refused:${change.id}`, { type: 'thought', body: refusedWorkText }, signal)
@@ -463,8 +471,7 @@ async function redelegated(ctx: SourceContext, client: LinearClient, issue: stri
     }
     return
   }
-  if (!context.children.nodes.some(child => !closed(child.state))) {
-    const details = await client.issue(issue, signal)
+  if (!someOpen(context.children)) {
     await tell(client, session, `chain-all-done:${change.id}`, { type: 'thought',
       body: `All sub-issues of ${details.identifier} are done; nothing to start. Add an open sub-issue and delegate it again to start a chain.` }, signal)
     ctx.state.set(CHAIN_KEYS.run(change.id), issue)
@@ -475,11 +482,10 @@ async function redelegated(ctx: SourceContext, client: LinearClient, issue: stri
     ctx.state.set(CHAIN_KEYS.run(change.id), issue)
     return
   }
-  const details = await client.issue(issue, signal)
   await startRun(ctx, client, { run: change.id, session, issue: details, delegator: change.person, delegation: true }, context, viewer, parallel, signal)
 }
 
-/** A delegation of an Issue without sub-issues waiting to start a run, with the session made for it once there is one. */
+/** A delegation of an Issue without open sub-issues waiting to start a run, with the session made for it once there is one. */
 interface Redelegation { change: string; at: string; person: { id: string; name?: string | null }; session?: string; url?: string; identifier?: string; waited?: boolean }
 const redelegations = (ctx: SourceContext) => ctx.state.get<Record<string, Redelegation>>(CHAIN_KEYS.redelegations) ?? {}
 function pend(ctx: SourceContext, issue: string, entry: Redelegation): void {
@@ -526,7 +532,7 @@ export function redelegationTrigger(issue: Issue, session: string, url: string, 
     channel: channel(issue, session, url), url, meta: meta(issue, session, 'session') }
 }
 
-/** Starts a re-delegated Issue without sub-issues as a first delegation would, in a session of its own recorded before its Trigger. */
+/** Starts a re-delegated Issue without open sub-issues as a first delegation would, in a session of its own recorded before its Trigger. */
 async function startRedelegation(env: Env, issue: string, entry: Redelegation, open: Map<string, Ticket[]>): Promise<void> {
   const { ctx, client, config, viewer, signal } = env
   if (!entry.session && (open.has(issue) || chainOf(ctx, issue)?.status === 'running' || fresh(ctx, issue, entry))) {
@@ -562,9 +568,9 @@ async function startRedelegation(env: Env, issue: string, entry: Redelegation, o
     ctx.state.set(KEYS.seen(session), true)
   }
   const context = await client.issueContext(issue, signal).catch((error: unknown) => { if (!signal.aborted) env.round.contextFailed++; throw error })
-  if (context.children.nodes.length) {
+  if (someOpen(context.children)) {
     await tell(client, session, `delegation-grown:${entry.change}`,
-      { type: 'thought', body: `Not started: ${details.identifier} has sub-issues now. Delegate it to the app again to work through them.` }, signal)
+      { type: 'thought', body: `Not started: ${details.identifier} has open sub-issues now. Delegate it to the app again to work through them.` }, signal)
     return settle(ctx, issue, entry.change)
   }
   const trigger = withParentDocuments(redelegationTrigger(details, session, entry.url ?? details.url, entry.change, entry.person.id, entry.at), details, context)
