@@ -2103,6 +2103,9 @@ describe('chain', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     const cases: [string, (w: ReturnType<typeof world>) => void][] = [
       ['shows no person', w => w.removals.set('epic-1', [w.removal({ actor: { id: VIEWER, name: 'dsh', app: true } })])],
+      ['shows no person', w => w.removals.set('epic-1', [w.removal({ actor: { id: 'other-app', name: 'Other', app: true } })])],
+      ['shows no person', w => w.removals.set('epic-1', [w.removal({ actor: { id: 'unclear', name: 'Unclear' } })])],
+      ['shows no person', w => w.removals.set('epic-1', [w.removal({ actor: { id: VIEWER, name: 'dsh', app: false } })])],
       ['shows no person', w => w.removals.set('epic-1', [w.removal({ botActor: { type: 'workflow' } })])],
       ['shows no person', w => w.removals.set('epic-1', [w.removal({ actor: null })])],
       ['does not show the change', w => w.removals.set('epic-1', [])],
@@ -2130,6 +2133,65 @@ describe('chain', () => {
       expect(log.mock.calls.filter(([line]) => String(line).includes('WEB-10 is no longer delegated') && String(line).includes(why))).toHaveLength(1)
     }
     log.mockRestore()
+  })
+
+  describe('a delegate removed more than once', () => {
+    beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.spyOn(console, 'log').mockImplementation(() => {}) })
+    afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() })
+    const later = (seconds: number) => { vi.setSystemTime(Date.now() + seconds * 1000) }
+    const stops = (w: ReturnType<typeof world>) => w.received.filter(trigger => trigger.meta.kind === 'chain-stop').map(trigger => [trigger.meta.issue, trigger.human, trigger.actor.id])
+    async function running() {
+      const w = world()
+      w.epic(); w.kid(2)
+      w.delegate('es1')
+      await w.round()
+      return w
+    }
+
+    it('counts a person\'s removal, also to another agent and by a clock slightly behind', async () => {
+      for (const change of [{}, { toDelegate: { id: 'other-agent' } }]) {
+        const w = await running()
+        later(60); await w.round()
+        w.removals.set('epic-1', [w.removal({ createdAt: new Date(Date.now() - 3000).toISOString(), ...change })])
+        w.epics.get('epic-1')!.delegate = change.toDelegate?.id ?? null
+        await w.round()
+        expect(stops(w)).toEqual([['kid-2', true, OWNER]])
+      }
+    })
+
+    it('does not blame a person for a removal from before the delegate was last seen', async () => {
+      const w = await running()
+      later(60)
+      w.removals.set('epic-1', [w.removal()])
+      later(60); await w.round()
+      w.epics.get('epic-1')!.delegate = null
+      later(60); await w.round()
+      expect(stops(w)).toEqual([['kid-2', false, '']])
+    })
+
+    it('does not blame a person for a removal from before a new run that never saw the delegate', async () => {
+      const w = await running()
+      w.removals.set('epic-1', [w.removal()])
+      later(60)
+      w.delegate('es2')
+      w.epics.get('epic-1')!.delegate = null
+      await w.round()
+      expect(stops(w)).toEqual([['kid-2', false, '']])
+    })
+
+    it('forgets who removed the delegate once it is back', async () => {
+      const w = await running()
+      w.epics.get('epic-1')!.delegate = null
+      w.receive.mockImplementationOnce(async () => { throw new Error('locked') })
+      expect((await w.round()).chainFailed).toBe(1)
+      w.epics.get('epic-1')!.delegate = VIEWER
+      later(60); await w.round()
+      expect(w.record()).toMatchObject({ status: 'running' })
+      w.removals.set('epic-1', [w.removal({ actor: { id: 'other-app', name: 'Other', app: true } })])
+      w.epics.get('epic-1')!.delegate = null
+      await w.round()
+      expect(stops(w)).toEqual([['kid-2', false, '']])
+    })
   })
 
   it('finishes a stop for a removed delegate that failed half-way without another history read', async () => {
