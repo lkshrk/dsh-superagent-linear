@@ -1512,7 +1512,7 @@ describe('chain', () => {
     const activities: { session: string; type: string; body: string }[] = []
     const completed: string[] = []
     const failures: Record<string, number> = {}
-    const hooks: { complete?: (id: string) => void } = {}
+    const hooks: { complete?: (id: string) => void; details?: (id: string) => void } = {}
     const history = new Map<string, Record<string, unknown>[]>()
     const removals = new Map<string, Record<string, unknown>[]>(), removalReads: string[] = []
     const removal = (fields: Record<string, unknown> = {}) => ({ id: 'removed', createdAt: new Date().toISOString(),
@@ -1560,6 +1560,7 @@ describe('chain', () => {
               pageInfo: { hasNextPage: relationsMore } } })), pageInfo: { hasNextPage: epic.more } } } }
       },
       ChainChild: variables => {
+        hooks.details?.(String(variables.id))
         const epic = epics.get(String(variables.id))
         if (gone.has(String(variables.id))) throw Object.assign(new Error('Entity not found'), { code: 'NOT_FOUND' })
         if (epic) return { issue: { ...chainSession('x', epic, T0).issue!, state: { type: epic.state }, labels: { nodes: (epic.labels ?? []).map(labelNode) } } }
@@ -2103,6 +2104,9 @@ describe('chain', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     const cases: [string, (w: ReturnType<typeof world>) => void][] = [
       ['shows no person', w => w.removals.set('epic-1', [w.removal({ actor: { id: VIEWER, name: 'dsh', app: true } })])],
+      ['shows no person', w => w.removals.set('epic-1', [w.removal({ actor: { id: 'other-app', name: 'Other', app: true } })])],
+      ['shows no person', w => w.removals.set('epic-1', [w.removal({ actor: { id: 'unclear', name: 'Unclear' } })])],
+      ['shows no person', w => w.removals.set('epic-1', [w.removal({ actor: { id: VIEWER, name: 'dsh', app: false } })])],
       ['shows no person', w => w.removals.set('epic-1', [w.removal({ botActor: { type: 'workflow' } })])],
       ['shows no person', w => w.removals.set('epic-1', [w.removal({ actor: null })])],
       ['does not show the change', w => w.removals.set('epic-1', [])],
@@ -2130,6 +2134,65 @@ describe('chain', () => {
       expect(log.mock.calls.filter(([line]) => String(line).includes('WEB-10 is no longer delegated') && String(line).includes(why))).toHaveLength(1)
     }
     log.mockRestore()
+  })
+
+  describe('a delegate removed more than once', () => {
+    beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.spyOn(console, 'log').mockImplementation(() => {}) })
+    afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() })
+    const later = (seconds: number) => { vi.setSystemTime(Date.now() + seconds * 1000) }
+    const stops = (w: ReturnType<typeof world>) => w.received.filter(trigger => trigger.meta.kind === 'chain-stop').map(trigger => [trigger.meta.issue, trigger.human, trigger.actor.id])
+    async function running() {
+      const w = world()
+      w.epic(); w.kid(2)
+      w.delegate('es1')
+      await w.round()
+      return w
+    }
+
+    it('counts a person\'s removal, also to another agent and by a clock slightly behind', async () => {
+      for (const change of [{}, { toDelegate: { id: 'other-agent' } }]) {
+        const w = await running()
+        later(60); await w.round()
+        w.removals.set('epic-1', [w.removal({ createdAt: new Date(Date.now() - 3000).toISOString(), ...change })])
+        w.epics.get('epic-1')!.delegate = change.toDelegate?.id ?? null
+        await w.round()
+        expect(stops(w)).toEqual([['kid-2', true, OWNER]])
+      }
+    })
+
+    it('does not blame a person for a removal from before the delegate was last seen', async () => {
+      const w = await running()
+      later(60)
+      w.removals.set('epic-1', [w.removal()])
+      later(60); await w.round()
+      w.epics.get('epic-1')!.delegate = null
+      later(60); await w.round()
+      expect(stops(w)).toEqual([['kid-2', false, '']])
+    })
+
+    it('does not blame a person for a removal from before a new run that never saw the delegate', async () => {
+      const w = await running()
+      w.removals.set('epic-1', [w.removal()])
+      later(60)
+      w.delegate('es2')
+      w.epics.get('epic-1')!.delegate = null
+      await w.round()
+      expect(stops(w)).toEqual([['kid-2', false, '']])
+    })
+
+    it('forgets who removed the delegate once it is back', async () => {
+      const w = await running()
+      w.epics.get('epic-1')!.delegate = null
+      w.receive.mockImplementationOnce(async () => { throw new Error('locked') })
+      expect((await w.round()).chainFailed).toBe(1)
+      w.epics.get('epic-1')!.delegate = VIEWER
+      later(60); await w.round()
+      expect(w.record()).toMatchObject({ status: 'running' })
+      w.removals.set('epic-1', [w.removal({ actor: { id: 'other-app', name: 'Other', app: true } })])
+      w.epics.get('epic-1')!.delegate = null
+      await w.round()
+      expect(stops(w)).toEqual([['kid-2', false, '']])
+    })
   })
 
   it('finishes a stop for a removed delegate that failed half-way without another history read', async () => {
@@ -2779,6 +2842,22 @@ describe('chain', () => {
       expect(w.historyReads).toEqual(['epic-1', 'epic-1'])
     })
 
+    it('stops the run at once when the delegate is removed again before the epic\'s details are read, and leaves a sub-issue delegated on its own', async () => {
+      for (const actor of [{ id: OWNER, name: 'Owner', app: false }, { id: 'other-app', name: 'Other', app: true }]) {
+        const w = await stoppedChain()
+        const own = sessionTrigger(session('s-own', T0, { issue: { ...chainSession('x', w.epics.get('epic-1')!, T0).issue!, id: 'kid-2', identifier: 'WEB-2' } }), VIEWER)!
+        await w.ctx.receive(own)
+        w.tickets.push({ id: 't-own', origin: { triggerId: own.id, triggerIds: [own.id] } })
+        const before = w.received.length
+        w.removals.set('epic-1', [w.removal({ actor })])
+        w.redelegate('h1')
+        w.hooks.details = id => { if (id === 'epic-1') w.epics.get(id)!.delegate = null }
+        await w.round(); await w.round()
+        expect(w.record()).toMatchObject({ run: 'h1', status: 'stopped', reason: 'WEB-10 is no longer delegated to the app' })
+        expect(w.received.slice(before)).toEqual([])
+      }
+    })
+
     it('starts from a chain record the Source holds no other state for, as one from before the watch existed', async () => {
       const w = await stoppedChain()
       w.state.set(CHAIN_KEYS.watched, undefined)
@@ -3372,7 +3451,7 @@ describe('progress', () => {
     h.ctx.tickets.open = () => tickets.filter(ticket => !ticket.ended)
     h.ctx.tickets.changed = (_after, limit) => ({ items: changes.splice(0, limit), next: { at: T0, id: 'x' } })
     h.ctx.tickets.queue = () => queue
-    return { ...h, said, failures, hooks, tries: () => tries, threads, tickets,
+    return { ...h, client: stub.client, said, failures, hooks, tries: () => tries, threads, tickets,
       ticket(id = 't1', triggerId = origin.id): Ticket { const ticket: Ticket = { id, origin: { triggerId, triggerIds: [triggerId] } }; tickets.push(ticket); return ticket },
       async round(ticket?: Ticket, stage?: TicketStage, waiting: string[] = []) {
         if (ticket && stage) changes = [{ ticket, stage }]
@@ -3414,6 +3493,105 @@ describe('progress', () => {
     expect((await w.round(ticket, WORKING)).said).toEqual([])
     expect((await w.round(ticket, person('answer'))).said).toEqual([['elicitation', 'The worker finished with its default and now waits for your answer: Blue or green?\n\nIts default: Blue']])
     expect((await w.round(ticket, person('answer'))).said).toEqual([])
+  })
+
+  describe('a question with a default whose turn ended before dsh-superagent sent it', () => {
+    const ELICITED = ['elicitation', 'The worker finished with its default and now waits for your answer: Blue or green?\n\nIts default: Blue']
+    async function ended() {
+      const w = progressing()
+      await w.round()
+      const ticket = w.ticket()
+      await w.round(ticket, WORKING)
+      ticket.attention = { id: 'a1', question: 'Blue or green?', default: 'Blue' }
+      ticket.assignments = [{ report: { state: 'waiting', at: '2026-11-12T10:01:00.000Z' } }]
+      const message: OutboundMessage = { id: 'reply-1', kind: 'reply', text: 'Blue or green? Unless told otherwise, Blue', ticketId: ticket.id, question: 'waits',
+        channel: { source: 'linear', thread: 'linear:issue:issue-1', address: { session: 's1' } } }
+      const kind = linearKind(w.client, id => w.ctx.tickets.get(id))
+      return { w, ticket, send: (question: OutboundMessage['question'] = 'waits') => kind.channel!.send({}, { ...message, question }),
+        elicited: () => w.said.filter(item => item.type === 'elicitation').length }
+    }
+
+    it('asks once, whichever of the two messages comes first', async () => {
+      const shown = await ended()
+      expect((await shown.w.round(shown.ticket, person('answer'))).said).toEqual([ELICITED])
+      expect(await shown.send()).toBe('sent')
+      expect(shown.elicited()).toBe(1)
+      const sent = await ended()
+      expect(await sent.send()).toBe('sent')
+      const { round, said } = await sent.w.round(sent.ticket, person('answer'))
+      expect([said, round.followFailed]).toEqual([[], 0])
+      expect(sent.elicited()).toBe(1)
+    })
+
+    it('asks last again when CI started the worker once more before the wait was shown, with one message for that wait in either order', async () => {
+      for (const sourceFirst of [true, false]) {
+        const { w, ticket, send, elicited } = await ended()
+        await send()
+        w.threads['github:41'] = { url: URL }
+        ticket.follows = [{ thread: 'github:41', own: true }]
+        ticket.assignments = [{ report: { state: 'progress', at: '2026-11-12T10:02:00.000Z' } }]
+        expect((await w.round(ticket, WORKING)).said).toEqual([['thought', `Opened [Pull request #41](${URL}).`]])
+        ticket.assignments = [{ report: { state: 'waiting', at: '2026-11-12T10:03:00.000Z' } }]
+        if (!sourceFirst) await send()
+        await w.round(ticket, person('answer'))
+        if (sourceFirst) await send()
+        expect(w.said.at(-1)!.type).toBe('elicitation')
+        expect(elicited()).toBe(2)
+      }
+    })
+
+    it('asks once when a restart lost what the Source had saved about the wait', async () => {
+      for (const sourceFirst of [true, false]) {
+        const { w, ticket, send, elicited } = await ended()
+        if (!sourceFirst) await send()
+        const before = structuredClone([...w.state])
+        await w.round(ticket, person('answer'))
+        w.state.clear()
+        for (const [key, value] of before) w.state.set(key, value)
+        if (sourceFirst) await send()
+        await w.round(ticket, person('answer'))
+        expect(elicited()).toBe(1)
+      }
+    })
+
+    it('still asks when the turn ends after the question went out, and each time a later turn leaves it open', async () => {
+      const { w, ticket, send } = await ended()
+      expect(await send('continues')).toBe('sent')
+      expect((await w.round(ticket, person('answer'))).said).toEqual([ELICITED])
+      await w.round(ticket, WORKING)
+      expect((await w.round(ticket, person('answer'))).said).toEqual([ELICITED])
+    })
+
+    it('asks again after an unrelated reply that came before the question was shown', async () => {
+      const { w, ticket, send } = await ended()
+      await send()
+      const start = w.ctx.triggers.get(ticket.origin.triggerId)!
+      await w.ctx.receive({ ...start, id: 'p1', at: '2026-11-12T10:02:00.000Z', text: 'By the way', meta: {} })
+      ticket.inputs = [{ kind: 'trigger', triggerId: 'p1', at: '2026-11-12T10:02:00.000Z', human: true }]
+      expect((await w.round(ticket, person('answer'))).said).toEqual([])
+      ticket.assignments = [{ report: { state: 'waiting', at: '2026-11-12T10:03:00.000Z' } }]
+      expect((await w.round(ticket, person('answer'))).said).toEqual([ELICITED])
+    })
+
+    it('asks again after a blocked worker went on, though the question went out while it was blocked', async () => {
+      const { w, ticket, send } = await ended()
+      ticket.assignments = [{ report: { state: 'blocked', at: '2026-11-12T10:01:00.000Z' } }]
+      await w.round(ticket, person('blocked'))
+      await send()
+      await w.round(ticket, WORKING)
+      ticket.assignments = [{ report: { state: 'waiting', at: '2026-11-12T10:02:00.000Z' } }]
+      expect((await w.round(ticket, person('answer'))).said).toEqual([ELICITED])
+    })
+
+    it('asks another question that follows it', async () => {
+      const { w, ticket, send, elicited } = await ended()
+      await w.round(ticket, person('answer'))
+      await w.round(ticket, WORKING)
+      ticket.attention = { id: 'a2', question: 'Big or small?', default: 'Big' }
+      await send()
+      expect((await w.round(ticket, person('answer'))).said).toEqual([])
+      expect(elicited()).toBe(2)
+    })
   })
 
   it('says once that the pull request opened and that CI finished on each head, holds both behind a question, and keeps a finished turn finished', async () => {
@@ -3954,6 +4132,21 @@ describe('plugin', () => {
     for (const dispose of effects) await dispose()
     expect(unregister).toHaveBeenCalled()
     expect(h.ctx.report).toHaveBeenCalledWith('linear', { state: 'paused', detail: 'Waiting for the deployment check' })
+  })
+
+  it('finds the ticket of a question it sends', async () => {
+    const ids: unknown[] = []
+    const stub = linear({ agentActivityCreate: variables => { ids.push((variables.input as { id: string }).id); return { agentActivityCreate: { success: true } } } })
+    vi.stubGlobal('fetch', stub.fetcher)
+    try {
+      const register = vi.fn((_kind: ReturnType<typeof linearKind>) => () => {})
+      const h = context({ tickets: [{ id: 't1', origin: { triggerId: 'x', triggerIds: ['x'] }, attention: { id: 'a1', question: 'Blue?', default: 'Blue' },
+        assignments: [{ report: { state: 'waiting', at: '2026-11-12T10:01:00.000Z' } }] }] })
+      apply({ orchestrator: { sources: { register: kind => register(kind as ReturnType<typeof linearKind>) }, context: () => ({ ...h.ctx, configured: () => false }) }, effect: execute => { execute() } })
+      await register.mock.calls[0]![0].channel!.send({}, { id: 'reply-1', kind: 'reply', text: 'Blue?', ticketId: 't1', question: 'waits',
+        channel: { source: 'linear', thread: 'x', address: { session: 's1' } } })
+      expect(ids).toEqual([stableUuid('question:t1:a1:2026-11-12T10:01:00.000Z')])
+    } finally { vi.unstubAllGlobals() }
   })
 
   it('serves the webhook without a sign-in, since Linear authenticates by signature', () => {

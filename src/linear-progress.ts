@@ -14,8 +14,8 @@ const RETRY_MAX_MS = 5 * 60_000
 const retryDelay = (failures: number) => failures < 2 ? 0 : Math.min(10_000 * 2 ** (failures - 1), RETRY_MAX_MS)
 
 type Shown = 'queued' | 'working' | 'asking' | 'stuck' | 'review'
-/** `question` is the last one asked in Linear, `settled` with the time its answer came in. `since` and `step` number the activities; `pulls` lists the Threads announced as opened, `checks` the commit and CI outcome announced, by Thread. */
-export interface Progress { since: string; step: number; stage?: TicketStage; shown?: Shown; started?: boolean; pulls: string[]; checks: Record<string, string>; question?: { id: string; at: string; session?: string; settled?: string }; retry?: { seed: string; count: number; at: string } }
+/** `question` is the last one asked in Linear, `settled` with the time its answer came in. `since` and `step` number the activities; `asked` is the shared activity this Source last asked a question with. `pulls` lists the Threads announced as opened, `checks` the commit and CI outcome announced, by Thread. */
+export interface Progress { since: string; step: number; stage?: TicketStage; shown?: Shown; started?: boolean; pulls: string[]; checks: Record<string, string>; question?: { id: string; at: string; session?: string; settled?: string }; retry?: { seed: string; count: number; at: string }; asked?: string }
 
 function shownFor(stage: TicketStage | undefined, position: number): Shown | undefined {
   if (position > 0) return 'queued'
@@ -34,6 +34,12 @@ function changeText(progress: Progress, shown: Shown, position: number, attentio
   if (shown !== 'stuck') return undefined
   const state = progress.stage?.stage === 'person' && progress.stage.action === 'failed' ? 'has failed' : 'is blocked'
   return { type: 'error', body: `The worker ${state} and waits for a person. Write in this session to let it go on.` }
+}
+
+/** The activity that asks a question whose default the worker finished with, one per wait, shared with dsh-superagent's own message so that Linear stores only one of them. */
+export function defaultQuestionActivity(ticket: Ticket): string | undefined {
+  const { attention } = ticket, reported = latestReport(ticket)
+  return attention?.id && attention.default && reported ? stableUuid(`question:${ticket.id}:${attention.id}:${reported}`) : undefined
 }
 
 /** The Linear session of the message that raised the ticket's question, when it came from one. */
@@ -129,7 +135,7 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
     const origin = ticket && originOf(ticket)
     if (!ticket || ticket.ended || !origin) { delete all[id]; save(); continue }
     const session = String(origin.meta.session)
-    const post = async (seed: string, content: ActivityContent, ephemeral = false, target = session, settles?: string): Promise<boolean> => {
+    const post = async (seed: string, content: ActivityContent, ephemeral = false, target = session, settles?: string, activity = stableUuid(`progress:${id}:${seed}`)): Promise<boolean> => {
       if (content.type !== 'elicitation') {
         // Read again before each post, as a question may have gone out since the round began.
         const attention = ctx.tickets.get(id)?.attention
@@ -137,7 +143,7 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
         if (progress.retry?.seed === seed && Date.now() < Date.parse(progress.retry.at)) { round.followFailed++; return false }
       }
       const posted = await attempt(ctx, round, id, `progress:${seed}`, `showing progress in session ${target}`,
-        () => client.activity(target, stableUuid(`progress:${id}:${seed}`), content, ephemeral, signal))
+        () => client.activity(target, activity, content, ephemeral, signal))
       if (!posted) {
         const count = (progress.retry?.seed === seed ? progress.retry.count : 0) + 1
         progress.retry = { seed, count, at: new Date(Date.now() + retryDelay(count)).toISOString() }
@@ -167,7 +173,10 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
       const content: ActivityContent | undefined = settled && !reopened ? undefined
         : reopened && ticket.attention && !ticket.attention.default ? { type: 'elicitation', body: `The worker still waits for your answer: ${ticket.attention.question}` }
         : changeText(progress, shown, position, ticket.attention)
-      if (content && !await post(`${progress.since}:${progress.step}:${shown}`, content, shown === 'queued', shown === 'asking' ? askedIn(ctx, ticket) : undefined)) continue
+      const asks = content?.type === 'elicitation' ? defaultQuestionActivity(ticket) : undefined
+      const activity = asks !== progress.asked ? asks : undefined
+      if (content && !await post(`${progress.since}:${progress.step}:${shown}`, content, shown === 'queued', shown === 'asking' ? askedIn(ctx, ticket) : undefined, undefined, activity)) continue
+      if (asks) progress.asked = asks
       if (reopened && question) progress.question = { id: question.id, at: reported, ...question.session ? { session: question.session } : {} }
       progress.shown = shown
       progress.step++

@@ -4,7 +4,7 @@ import { LinearClient, LinearError, READ_PAGES, stableUuid, type ActivityContent
 import type { OutboundMessage, SourceContext, SourceKind, Ticket, Trigger } from './types.ts'
 import { Waker } from './webhook.ts'
 import { CHAIN_KEYS, chainOf, advanceChains, epicMention, epicPrompt, followDelegations, holdUnreadable, isEpic, labelled, mayControl, ownSession, refuseDelegation, releaseHold, startChain, stopChain, unreadableText, watch } from './linear-chain.ts'
-import { showProgress } from './linear-progress.ts'
+import { defaultQuestionActivity, showProgress } from './linear-progress.ts'
 
 export const SOURCE = 'linear'
 export const HEALTH = 'linear'
@@ -240,12 +240,14 @@ export function withMode(trigger: Trigger, context: IssueContext | undefined): T
 }
 
 const CONTENT: Record<OutboundMessage['kind'], ActivityContent['type']> = { acknowledgement: 'thought', reply: 'response', notice: 'response' }
-/** Sends a message as an activity in its session, once per message id. */
-export async function sendLinear(client: LinearClient, message: OutboundMessage): Promise<'sent' | 'gone'> {
+/** Sends a message as an activity in its session, once per message id; a question of a worker that finished with its default is asked once with `showProgress`. */
+export async function sendLinear(client: LinearClient, message: OutboundMessage, ticket?: Ticket): Promise<'sent' | 'gone'> {
   const { session } = message.channel.address
   if (!session) throw new Error('Missing Linear session')
+  const finished = message.question === 'waits' && ticket?.assignments?.at(-1)?.report?.state === 'waiting'
+  const id = (finished ? defaultQuestionActivity(ticket) : undefined) ?? stableUuid(`message:${message.id}`)
   try {
-    await client.activity(session, stableUuid(`message:${message.id}`), { type: message.question === 'waits' ? 'elicitation' : CONTENT[message.kind], body: message.text },
+    await client.activity(session, id, { type: message.question === 'waits' ? 'elicitation' : CONTENT[message.kind], body: message.text },
       false, undefined, message.question === 'continues')
     return 'sent'
   } catch (error) {
@@ -257,7 +259,7 @@ export async function sendLinear(client: LinearClient, message: OutboundMessage)
 const IDENTIFIER = /^[A-Z0-9]+-\d+$/
 const ISSUE_URL = /^https:\/\/linear\.app\//
 const matching = (value: unknown, pattern: RegExp) => typeof value === 'string' && pattern.test(value) ? value : ''
-export function linearKind(client: LinearClient): SourceKind<LinearConfig> {
+export function linearKind(client: LinearClient, ticket: (id: string) => Ticket | undefined = () => undefined): SourceKind<LinearConfig> {
   return {
     kind: SOURCE,
     title: { zh: 'Linear', en: 'Linear' },
@@ -284,7 +286,7 @@ export function linearKind(client: LinearClient): SourceKind<LinearConfig> {
     },
     channel: {
       allowed: (address, config) => teamOf(config, { team: address.team, teamKey: address.teamKey }) !== undefined,
-      send: (_host, message) => sendLinear(client, message),
+      send: (_host, message) => sendLinear(client, message, message.ticketId ? ticket(message.ticketId) : undefined),
       link: address => ({ url: address.url ?? '', label: { zh: `Linear ${address.identifier ?? ''}`, en: `Linear ${address.identifier ?? ''}` } }),
     },
     find: query => ({ threads: [], terms: [...new Set(query.match(/\b[A-Z][A-Z0-9]*-\d+\b/g) ?? [])] }),

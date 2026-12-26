@@ -103,7 +103,7 @@ async function startRun(ctx: SourceContext, client: LinearClient, start: Start, 
     const carried = before?.status === 'running' ? [...busy(ctx, before)].flatMap(id => before.started[id] ? [[id, before.started[id]] as const] : []) : []
     save(ctx, issue.id, { run, session, delegator: { id: delegator.id, ...delegator.name ? { name: delegator.name } : {} },
       status: 'running', team: issue.team.id, teamKey: issue.team.key, ...issue.project ? { project: issue.project.id, ...issue.project.name ? { projectName: issue.project.name } : {} } : {},
-      identifier: issue.identifier, url: issue.url, delegated: issue.delegate?.id === viewer, seen: new Date().toISOString(), started: Object.fromEntries(carried),
+      identifier: issue.identifier, url: issue.url, delegated: !!start.delegation || issue.delegate?.id === viewer, seen: new Date().toISOString(), started: Object.fromEntries(carried),
       ...start.delegation ? { delegation: { at: new Date().toISOString() } } : {} })
   }
   setActive(ctx, issue.id, true)
