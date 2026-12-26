@@ -3506,6 +3506,37 @@ describe('progress', () => {
       expect(sent.elicited()).toBe(1)
     })
 
+    it('asks last again when CI started the worker once more before the wait was shown, with one message for that wait in either order', async () => {
+      for (const sourceFirst of [true, false]) {
+        const { w, ticket, send, elicited } = await ended()
+        await send()
+        w.threads['github:41'] = { url: URL }
+        ticket.follows = [{ thread: 'github:41', own: true }]
+        ticket.assignments = [{ report: { state: 'progress', at: '2026-11-12T10:02:00.000Z' } }]
+        expect((await w.round(ticket, WORKING)).said).toEqual([['thought', `Opened [Pull request #41](${URL}).`]])
+        ticket.assignments = [{ report: { state: 'waiting', at: '2026-11-12T10:03:00.000Z' } }]
+        if (!sourceFirst) await send()
+        await w.round(ticket, person('answer'))
+        if (sourceFirst) await send()
+        expect(w.said.at(-1)!.type).toBe('elicitation')
+        expect(elicited()).toBe(2)
+      }
+    })
+
+    it('asks once when a restart lost what the Source had saved about the wait', async () => {
+      for (const sourceFirst of [true, false]) {
+        const { w, ticket, send, elicited } = await ended()
+        if (!sourceFirst) await send()
+        const before = structuredClone([...w.state])
+        await w.round(ticket, person('answer'))
+        w.state.clear()
+        for (const [key, value] of before) w.state.set(key, value)
+        if (sourceFirst) await send()
+        await w.round(ticket, person('answer'))
+        expect(elicited()).toBe(1)
+      }
+    })
+
     it('still asks when the turn ends after the question went out, and each time a later turn leaves it open', async () => {
       const { w, ticket, send } = await ended()
       expect(await send('continues')).toBe('sent')
@@ -4097,7 +4128,7 @@ describe('plugin', () => {
       apply({ orchestrator: { sources: { register: kind => register(kind as ReturnType<typeof linearKind>) }, context: () => ({ ...h.ctx, configured: () => false }) }, effect: execute => { execute() } })
       await register.mock.calls[0]![0].channel!.send({}, { id: 'reply-1', kind: 'reply', text: 'Blue?', ticketId: 't1', question: 'waits',
         channel: { source: 'linear', thread: 'x', address: { session: 's1' } } })
-      expect(ids).toEqual([stableUuid('question:t1:a1')])
+      expect(ids).toEqual([stableUuid('question:t1:a1:2026-11-12T10:01:00.000Z')])
     } finally { vi.unstubAllGlobals() }
   })
 

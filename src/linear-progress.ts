@@ -14,7 +14,7 @@ const RETRY_MAX_MS = 5 * 60_000
 const retryDelay = (failures: number) => failures < 2 ? 0 : Math.min(10_000 * 2 ** (failures - 1), RETRY_MAX_MS)
 
 type Shown = 'queued' | 'working' | 'asking' | 'stuck' | 'review'
-/** `question` is the last one asked in Linear, `settled` with the time its answer came in. `since` and `step` number the activities; `asked` is the question whose default this Source last said the worker finished with. `pulls` lists the Threads announced as opened, `checks` the commit and CI outcome announced, by Thread. */
+/** `question` is the last one asked in Linear, `settled` with the time its answer came in. `since` and `step` number the activities; `asked` is the shared activity this Source last asked a question with. `pulls` lists the Threads announced as opened, `checks` the commit and CI outcome announced, by Thread. */
 export interface Progress { since: string; step: number; stage?: TicketStage; shown?: Shown; started?: boolean; pulls: string[]; checks: Record<string, string>; question?: { id: string; at: string; session?: string; settled?: string }; retry?: { seed: string; count: number; at: string }; asked?: string }
 
 function shownFor(stage: TicketStage | undefined, position: number): Shown | undefined {
@@ -36,10 +36,10 @@ function changeText(progress: Progress, shown: Shown, position: number, attentio
   return { type: 'error', body: `The worker ${state} and waits for a person. Write in this session to let it go on.` }
 }
 
-/** The activity that asks a question whose default the worker finished with, shared with dsh-superagent's own message so that Linear stores only one of them. */
+/** The activity that asks a question whose default the worker finished with, one per wait, shared with dsh-superagent's own message so that Linear stores only one of them. */
 export function defaultQuestionActivity(ticket: Ticket): string | undefined {
-  const { attention } = ticket
-  return attention?.id && attention.default ? stableUuid(`question:${ticket.id}:${attention.id}`) : undefined
+  const { attention } = ticket, reported = latestReport(ticket)
+  return attention?.id && attention.default && reported ? stableUuid(`question:${ticket.id}:${attention.id}:${reported}`) : undefined
 }
 
 /** The Linear session of the message that raised the ticket's question, when it came from one. */
@@ -173,8 +173,8 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
       const content: ActivityContent | undefined = settled && !reopened ? undefined
         : reopened && ticket.attention && !ticket.attention.default ? { type: 'elicitation', body: `The worker still waits for your answer: ${ticket.attention.question}` }
         : changeText(progress, shown, position, ticket.attention)
-      const asks = content?.type === 'elicitation' ? ticket.attention?.id : undefined
-      const activity = asks && !reopened && progress.asked !== asks ? defaultQuestionActivity(ticket) : undefined
+      const asks = content?.type === 'elicitation' ? defaultQuestionActivity(ticket) : undefined
+      const activity = asks !== progress.asked ? asks : undefined
       if (content && !await post(`${progress.since}:${progress.step}:${shown}`, content, shown === 'queued', shown === 'asking' ? askedIn(ctx, ticket) : undefined, undefined, activity)) continue
       if (asks) progress.asked = asks
       if (reopened && question) progress.question = { id: question.id, at: reported, ...question.session ? { session: question.session } : {} }
