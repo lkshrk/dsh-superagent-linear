@@ -2598,6 +2598,30 @@ describe('chain', () => {
     }
   })
 
+  it('ends the chain of an epic with a ticket of its own only on a stop, as the person who sent it, and once', async () => {
+    const w = world()
+    w.epic()
+    const origin = { ...sessionTrigger(chainSession('es0', w.epics.get('epic-1')!, T0), VIEWER)!, human: true }
+    await w.ctx.receive(origin)
+    w.tickets.push({ id: 't-own', origin: { triggerId: origin.id, triggerIds: [origin.id] } })
+    w.kid(2)
+    w.delegate('es1')
+    await w.round()
+    const chainStops = () => w.received.filter(trigger => trigger.meta.kind === 'chain-stop').map(trigger => [trigger.id, trigger.human, trigger.actor.id])
+    w.prompt('p1', 'epic-1', { content: { body: 'use the new API' } })
+    await w.round()
+    expect(w.received.map(trigger => trigger.id)).toContain('linear:prompt:p1')
+    expect(w.record()!.status).toBe('running')
+    expect(chainStops()).toEqual([])
+    w.prompt('p2', 'epic-1', { signal: 'stop', content: { body: '' } })
+    await w.round()
+    expect(chainStops()).toEqual([['linear:chain-stop:es1:kid-2', true, OWNER]])
+    w.prompt('p3', 'epic-1', { signal: 'stop', content: { body: '' } })
+    await w.round()
+    expect(w.received.map(trigger => trigger.id)).toContain('linear:prompt:p3')
+    expect(chainStops()).toHaveLength(1)
+  })
+
   it('does not pass an answered stop on to the ticket the Issue gets later, nor start a chain from a prompt a ticket took in', async () => {
     const w = world()
     w.epic(); w.kid(2)
