@@ -2494,6 +2494,31 @@ describe('chain', () => {
     })
   })
 
+  it('stops both the chain and the epic\'s own ticket on a stop, once, and only the ticket hears one from a person who may not control the chain', async () => {
+    for (const [user, stopped] of [[OWNER, true], ['u-guest', false]] as const) {
+      const w = world()
+      w.epic()
+      const origin = { ...sessionTrigger(chainSession('es0', w.epics.get('epic-1')!, T0), VIEWER)!, human: true }
+      await w.ctx.receive(origin)
+      w.tickets.push({ id: 't-own', origin: { triggerId: origin.id, triggerIds: [origin.id] } })
+      w.kid(2); w.kid(3)
+      const alone = sessionTrigger(session('s-alone', T0, { issue: { ...chainSession('x', w.epics.get('epic-1')!, T0).issue!, id: 'kid-9', identifier: 'WEB-9' } }), VIEWER)!
+      await w.ctx.receive(alone)
+      w.tickets.push({ id: 't-alone', origin: { triggerId: alone.id, triggerIds: [alone.id] } })
+      w.delegate('es1')
+      await w.round()
+      expect(w.record()!.status).toBe('running')
+      w.prompt('p1', 'epic-1', { signal: 'stop', content: { body: '' }, user: { id: user } })
+      await w.round(); await w.round()
+      const stops = new Set(w.received.filter(trigger => trigger.meta.signal === 'stop').map(trigger => trigger.id))
+      expect([...stops]).toEqual([...stopped ? ['linear:chain-stop:es1:kid-2', 'linear:chain-stop:es1:kid-3'] : [], 'linear:prompt:p1'])
+      expect(w.record()!.status).toBe(stopped ? 'stopped' : 'running')
+      w.delegate('es2')
+      await w.round(); await w.round()
+      expect(w.record()).toMatchObject({ run: 'es2', status: 'running' })
+    }
+  })
+
   it('does not pass an answered stop on to the ticket the Issue gets later, nor start a chain from a prompt a ticket took in', async () => {
     const w = world()
     w.epic(); w.kid(2)

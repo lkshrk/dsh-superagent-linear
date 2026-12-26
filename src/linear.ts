@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { LinearClient, LinearError, READ_PAGES, stableUuid, type ActivityContent, type IssueContext, type IssueStatus, type Prompt, type Read, type Session, type Undelegation } from './linear-api.ts'
 import type { OutboundMessage, SourceContext, SourceKind, Ticket, Trigger } from './types.ts'
 import { Waker } from './webhook.ts'
-import { CHAIN_KEYS, chainOf, advanceChains, epicMention, epicPrompt, followDelegations, holdUnreadable, isEpic, labelled, mayControl, ownSession, refuseDelegation, releaseHold, startChain, unreadableText, watch } from './linear-chain.ts'
+import { CHAIN_KEYS, chainOf, advanceChains, epicMention, epicPrompt, followDelegations, holdUnreadable, isEpic, labelled, mayControl, ownSession, refuseDelegation, releaseHold, startChain, stopChain, unreadableText, watch } from './linear-chain.ts'
 import { showProgress } from './linear-progress.ts'
 
 export const SOURCE = 'linear'
@@ -452,6 +452,10 @@ export async function pollLinear(ctx: SourceContext, client: LinearClient, confi
       let served = false
       if (open) {
         const { team, teamKey } = open.origin.meta
+        const chain = found.meta.signal === 'stop' && !ctx.triggers.get(found.id) ? chainOf(ctx, issueId!) : undefined
+        if (chain?.status === 'running' && mayControl(ctx, prompt.user?.id)) {
+          await stopChain(ctx, client, issueId!, chain, 'stop requested in Linear', { id: found.actor.id }, signal)
+        }
         trigger = placed(ctx, { ...found, meta: { ...found.meta, team, teamKey } }, open.ticket.execution?.repository ?? repositoryMeta(open.origin))
       } else {
         // A running chain can be stopped from its session wherever its epic belongs by now.

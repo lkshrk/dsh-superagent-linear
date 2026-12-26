@@ -124,7 +124,7 @@ For each session after the cursor, the round:
 
 ### Prompts
 
-For each prompt after the cursor, the round finds an open ticket on the same Issue. With one, the prompt follows that ticket's team and repository; a prompt answered or refused before that ticket opened is skipped. A prompt on an epic whose chain is running goes to the chain without routing, so that a stop works after its label, project or team changed. Without either, it is routed like a session; a misrouted, unmapped or mislabelled prompt gets one `error` activity. A routed prompt on an epic goes to the chain logic first. An exact `start` from an admitted person may start a run, a stop from one ends it, and anything else gets the status or the refusal instead of a Trigger.
+For each prompt after the cursor, the round finds an open ticket on the same Issue. With one, the prompt follows that ticket's team and repository, and an admitted person's stop also ends a running chain of the Issue; a prompt answered or refused before that ticket opened is skipped. A prompt on an epic whose chain is running goes to the chain without routing, so that a stop works after its label, project or team changed. Without either, it is routed like a session; a misrouted, unmapped or mislabelled prompt gets one `error` activity. A routed prompt on an epic goes to the chain logic first. An exact `start` from an admitted person may start a run, a stop from one ends it, and anything else gets the status or the refusal instead of a Trigger.
 
 A `receive` that answers `duplicate` is not counted in the round's sessions or prompts.
 
