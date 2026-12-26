@@ -239,7 +239,7 @@ Other ways to start a chain:
 - Write exactly `start` (any case) in the session of a delegated epic that has open sub-issues and no running chain. Any other message gets the chain's status.
 - Delegate an epic the Source already knows to the app again. Linear reuses the old session, so the Source finds the re-delegation in the Issue's history. A delegation made by an automation or integration does not start a chain; write `start` instead.
 
-A mention of an epic, or a prompt while a chain runs, gets a thought with the chain's status. A stop in the epic's session ends the chain.
+A mention of an epic, or a prompt while a chain runs, gets a thought with the chain's status. A stop in the epic's session ends the chain, and also stops a ticket the epic itself still has open.
 
 Only users on the Linear Source's allowed list can start or stop a chain: by delegating, re-delegating, writing `start`, or sending a stop. The Source asks dsh-superagent through `admits`. Anyone else gets "Only users on the Linear Source's allowed list can start or stop a chain of sub-issues." Without `admits`, nobody can, and health says "nobody can start or stop a sub-issue chain: this dsh-superagent version cannot check the Linear policy".
 
@@ -254,7 +254,9 @@ A chain stops when:
 - a sub-issue works in no repository the deployment serves, its `Repo` label names another repository, or the admission table filters it;
 - a person sends a stop in the epic's session.
 
-Started sub-issues then get a stop Trigger, and the epic's session gets the reason. A new run skips completed sub-issues and keeps the ones still running.
+Started sub-issues then get a stop Trigger, and the epic's session gets the reason. A person's stop or removal of the delegate is attributed to that person, as on a single Issue; other stops are not, and dsh-superagent does not end tickets for those. A removal leaves completed and canceled sub-issues alone.
+
+When the app or an automation removed the delegate, or the epic's history does not show who did or cannot be read, the chain ends without a person's stop and the log says why: nothing more starts, and dsh-superagent does not end the running tickets. The history is read once per removal. A new run skips completed sub-issues and keeps the ones still running.
 
 ## Webhook
 
