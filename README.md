@@ -248,7 +248,7 @@ A chain stops when:
 - a sub-issue's ticket ended while the sub-issue is still open;
 - a sub-issue got no ticket within 30 minutes;
 - nothing running can unblock the rest, such as a cycle, a blocker outside the epic, or a blocker the app cannot read ("stalled: ENG-13 waits for ENG-12");
-- a person removed the app as the epic's delegate while sub-issues are still open;
+- the epic was delegated to the app and no longer is, while sub-issues are still open;
 - the epic was completed or canceled while sub-issues are still open, or has no sub-issues left;
 - the epic has more than 30 sub-issues, or a sub-issue more than 20 relations;
 - a sub-issue works in no repository the deployment serves, its `Repo` label names another repository, or the admission table filters it;
@@ -256,7 +256,7 @@ A chain stops when:
 
 Started sub-issues then get a stop Trigger, and the epic's session gets the reason. A person's stop or removal of the delegate is attributed to that person, as on a single Issue; other stops are not, and dsh-superagent does not end tickets for those. A removal leaves completed and canceled sub-issues alone.
 
-When the app or an automation removed the delegate, or the epic's history does not show who did or cannot be read, the chain goes on and the log says why. The history is read once per removal. A stop in the epic's session still ends the chain. A new run skips completed sub-issues and keeps the ones still running.
+When the app or an automation removed the delegate, or the epic's history does not show who did or cannot be read, the chain ends without a person's stop and the log says why: nothing more starts, and dsh-superagent does not end the running tickets. The history is read once per removal. A new run skips completed sub-issues and keeps the ones still running.
 
 ## Webhook
 

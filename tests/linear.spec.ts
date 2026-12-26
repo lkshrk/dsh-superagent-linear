@@ -2099,7 +2099,7 @@ describe('chain', () => {
     expect(epicReads()).toEqual(['epic-1'])
   })
 
-  it('goes on, logs why and reads the history once when no person is known to have removed the epic\'s delegate, and stops on a later removal by one', async () => {
+  it('ends the chain without a person\'s stop when none is known to have removed the epic\'s delegate, logs why once, and starts no further sub-issue', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     const cases: [string, (w: ReturnType<typeof world>) => void][] = [
       ['shows no person', w => w.removals.set('epic-1', [w.removal({ actor: { id: VIEWER, name: 'dsh', app: true } })])],
@@ -2117,17 +2117,17 @@ describe('chain', () => {
       await w.round(); await w.round()
       arrange(w)
       w.epics.get('epic-1')!.delegate = null
+      w.receive.mockImplementationOnce(async () => { throw new Error('locked') })
+      expect((await w.round()).chainFailed).toBe(1)
       await w.round()
-      await w.round()
+      w.close(2)
+      await w.round(); await w.round()
+      expect(w.startedKids()).toEqual(['WEB-2', 'WEB-3'])
+      expect(w.received.filter(trigger => trigger.meta.signal === 'stop').map(trigger => [trigger.id, trigger.human, trigger.actor.id])).toEqual([
+        ['linear:chain-stop:es1:kid-2', false, ''], ['linear:chain-stop:es1:kid-3', false, '']])
+      expect(w.record()).toMatchObject({ status: 'stopped', reason: 'WEB-10 is no longer delegated to the app' })
       expect(w.removalReads).toEqual(['epic-1'])
-      expect(w.received.filter(trigger => trigger.meta.signal === 'stop')).toEqual([])
-      expect(w.record()).toMatchObject({ status: 'running', delegated: false })
       expect(log.mock.calls.filter(([line]) => String(line).includes('WEB-10 is no longer delegated') && String(line).includes(why))).toHaveLength(1)
-      w.failures.RemovalHistory = 0
-      w.removals.delete('epic-1')
-      w.epics.get('epic-1')!.delegate = VIEWER; await w.round()
-      w.epics.get('epic-1')!.delegate = null; await w.round()
-      expect(w.record()).toMatchObject({ status: 'stopped' })
     }
     log.mockRestore()
   })

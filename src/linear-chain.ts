@@ -29,8 +29,8 @@ export interface ChainRecord {
   team: string; teamKey: string; project?: string; projectName?: string; identifier: string; url: string
   delegated: boolean; started: Record<string, Started>; children?: { id: string; identifier: string }[]; checked?: string
   delegation?: { at: string }; waiting?: string
-  /** When the epic was last seen delegated to the app, and the person who has removed it since. */
-  seen?: string; removedBy?: { id: string }
+  /** When the epic was last seen delegated to the app, and the person who has removed it since, or null when none is known. */
+  seen?: string; removedBy?: { id: string } | null
 }
 type Child = Chain['children']['nodes'][number]
 const UNREADABLE_BLOCKER = { id: '', identifier: 'an issue the app cannot read', state: null }
@@ -250,8 +250,8 @@ export async function advanceChains(ctx: SourceContext, client: LinearClient, co
   }
 }
 
-/** The person who removed the app as the epic's delegate; logs why when the history shows none, and the chain then goes on. */
-async function remover({ client, viewer, signal }: Env, epic: string, record: ChainRecord): Promise<{ id: string } | undefined> {
+/** The person who removed the app as the epic's delegate; null, with the reason logged, when the history shows none. */
+async function remover({ client, viewer, signal }: Env, epic: string, record: ChainRecord): Promise<{ id: string } | null> {
   const since = new Date((record.seen ? Date.parse(record.seen) : DELEGATION_OVERLAP_MS) - DELEGATION_OVERLAP_MS).toISOString()
   let why: string
   try {
@@ -262,8 +262,8 @@ async function remover({ client, viewer, signal }: Env, epic: string, record: Ch
     if (signal.aborted) throw error
     why = `its history could not be read: ${String(error)}`
   }
-  console.log(`dsh-superagent-linear: ${record.identifier} is no longer delegated to the app, but its sub-issues go on: ${why}`)
-  return undefined
+  console.log(`dsh-superagent-linear: ${record.identifier} is no longer delegated to the app; its chain ends without a person's stop: ${why}`)
+  return null
 }
 
 async function advance(env: Env, epic: string, record: ChainRecord): Promise<void> {
@@ -287,13 +287,10 @@ async function advance(env: Env, epic: string, record: ChainRecord): Promise<voi
   // Linear can close a parent together with its last sub-issue, and may drop its delegate as it does.
   const finished = children.length > 0 && !chain.children.pageInfo.hasNextPage && children.every(child => closed(child.state))
   if (chain.delegate?.id !== viewer && record.delegated && !finished) {
-    record.removedBy ??= await remover(env, epic, record)
-    if (!record.removedBy) record.delegated = false
+    if (record.removedBy === undefined) record.removedBy = await remover(env, epic, record)
     save(ctx, epic, record)
-    if (record.removedBy) {
-      const finishedChildren = new Set(children.filter(child => closed(child.state)).map(child => child.id))
-      return await stopChain(ctx, client, epic, record, `${record.identifier} is no longer delegated to the app`, record.removedBy, signal, finishedChildren)
-    }
+    const finishedChildren = new Set(children.filter(child => closed(child.state)).map(child => child.id))
+    return await stopChain(ctx, client, epic, record, `${record.identifier} is no longer delegated to the app`, record.removedBy ?? undefined, signal, finishedChildren)
   }
   if (closed(chain.state) && !finished) return await stop(`${record.identifier} was ${chain.state!.type}`)
   if (!finished && (chain.children.pageInfo.hasNextPage || children.some(child => child.inverseRelations.pageInfo.hasNextPage))) {

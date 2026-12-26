@@ -84,7 +84,7 @@ Each activity id is a deterministic UUID in v4 layout, derived from a seed such 
 | An Issue context error on a chain sub-issue | The sub-issue is taken in without context. |
 | A pull request link, Issue completion or progress message error | Retried each round for up to 24 hours after the first failure, counted in health as "pull request links, Issue completions or progress messages failing". Then given up with a log line. A progress message is retried at growing intervals, from 10 seconds up to 5 minutes; a question or a changed state goes out in the next round. |
 | Any other error while showing progress | Counted in health as "progress not shown in sessions". It comes last in the round, so stops and chains are handled first. |
-| Any error on the team list, an `issues` chunk, or an undelegation history read | Swallowed. The round goes on: teams are reported unverified, the chunk waits for the next check, or a ticket's stop is unattributed and an epic's chain goes on, with a log line. |
+| Any error on the team list, an `issues` chunk, or an undelegation history read | Swallowed. The round goes on: teams are reported unverified, the chunk waits for the next check, or the stop is unattributed, for an epic with a log line. |
 | Any error while advancing a chain or checking re-delegation | Counted in health as "sub-issue chains not advanced". The round goes on. |
 
 ## Session states
