@@ -79,7 +79,7 @@ const CREATE_ACTIVITY = `mutation($input: AgentActivityCreateInput!) { agentActi
 const ADD_URLS = `mutation($id: String!, $input: AgentSessionUpdateInput!) { agentSessionUpdate(id: $id, input: $input) { success } }`
 const ISSUE_STATE = `query($id: String!) { issue(id: $id) { state { type } team { states { nodes { id type position } } } } }`
 const ISSUES = 'query($ids: [ID!]) { issues(first: 50, filter: { id: { in: $ids } }) { nodes { id delegate { id } state { type } completedAt canceledAt } } }'
-const HISTORY = `query($id: String!) { issue(id: $id) { history(first: 50) { nodes { id createdAt actor { id name } fromDelegate { id } toDelegate { id } } } } }`
+const HISTORY = `query RemovalHistory($id: String!) { issue(id: $id) { history(first: 50) { nodes { id createdAt actor { id name app } botActor { type } fromDelegate { id } toDelegate { id } } } } }`
 const DELEGATION_HISTORY = `query DelegationHistory($id: String!) { issue(id: $id) { history(first: 50) { nodes { id createdAt actor { id name app } botActor { type } toDelegate { id } } } } }`
 const DELEGATED_ISSUES = `query DelegatedIssues($viewer: ID!, $since: DateTimeOrDuration!, $after: String) {
   issues(first: 50, after: $after, filter: { delegate: { id: { eq: $viewer } }, updatedAt: { gt: $since } }) { nodes { id } pageInfo { hasNextPage endCursor } } }`
@@ -114,7 +114,8 @@ export type Issue = z.infer<typeof Issue>
 
 /** An Issue's delegate, and when it closed (moved to a completed or canceled state), if it is closed. */
 export interface IssueStatus { delegate: string | null; closedAt?: string }
-export interface Undelegation { id: string; at: string; actor?: { id: string; name?: string | null } }
+/** `person` is set when the history shows that a person made the change: no app and no automation. */
+export interface Undelegation { id: string; at: string; actor?: { id: string; name?: string | null }; person?: true }
 export interface Delegation { id: string; at: string; person?: { id: string; name?: string | null } }
 /** Items read after a time, oldest first; `next` is set when older items after that time are still unread. */
 export interface Read<T> { items: T[]; unreadable: number; next?: string }
@@ -288,13 +289,15 @@ export class LinearClient {
   }
   /** The newest of the issue's last 50 changes, made at or after `since`, that took its delegation away from `agent`. */
   async undelegation(issue: string, agent: string, since: string, signal?: AbortSignal): Promise<Undelegation | undefined> {
-    const entry = z.looseObject({ id: z.string(), createdAt: z.string(), actor: User.nullish(), fromDelegate: z.object({ id: z.string() }).nullish(),
+    const entry = z.looseObject({ id: z.string(), createdAt: z.string(), actor: z.looseObject({ id: z.string(), name: z.string().nullish(), app: z.boolean().nullish() }).nullish(),
+      botActor: z.looseObject({ type: z.string().nullish() }).nullish(), fromDelegate: z.object({ id: z.string() }).nullish(),
       toDelegate: z.object({ id: z.string() }).nullish() })
     const data = z.object({ issue: z.object({ history: z.object({ nodes: z.array(entry) }) }) }).parse(await this.request(HISTORY, { id: issue }, signal))
     const change = data.issue.history.nodes
       .filter(node => node.fromDelegate?.id === agent && node.toDelegate?.id !== agent && Date.parse(node.createdAt) >= Date.parse(since))
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0]
-    return change && { id: change.id, at: change.createdAt, ...change.actor ? { actor: { id: change.actor.id, name: change.actor.name } } : {} }
+    const person = change?.actor?.app === false && !change.botActor && change.actor.id !== agent
+    return change && { id: change.id, at: change.createdAt, ...change.actor ? { actor: { id: change.actor.id, name: change.actor.name } } : {}, ...person ? { person } : {} }
   }
   /** The Issues delegated to `agent` that changed after `since`; throws rather than return part of them. */
   async delegatedIssues(agent: string, since: string, signal?: AbortSignal): Promise<string[]> {

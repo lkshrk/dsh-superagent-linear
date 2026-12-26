@@ -1514,6 +1514,9 @@ describe('chain', () => {
     const failures: Record<string, number> = {}
     const hooks: { complete?: (id: string) => void } = {}
     const history = new Map<string, Record<string, unknown>[]>()
+    const removals = new Map<string, Record<string, unknown>[]>(), removalReads: string[] = []
+    const removal = (fields: Record<string, unknown> = {}) => ({ id: 'removed', createdAt: new Date().toISOString(),
+      actor: { id: OWNER, name: 'Owner', app: false }, botActor: null, fromDelegate: { id: VIEWER }, toDelegate: null, ...fields })
     const delegateReads: string[][] = [], historyReads: string[] = [], delegatedReads: string[] = []
     const gone = new Set<string>()
     let relationsMore = false
@@ -1590,6 +1593,10 @@ describe('chain', () => {
         delegatedReads.push(String(variables.since))
         return { issues: page([...epics.values()].filter(epic => epic.delegate === VIEWER && epic.updatedAt && epic.updatedAt > String(variables.since)).map(epic => ({ id: epic.id }))) }
       },
+      RemovalHistory: variables => {
+        removalReads.push(String(variables.id)); failing('RemovalHistory')
+        return { issue: { history: { nodes: removals.get(String(variables.id)) ?? [removal()] } } }
+      },
       DelegationHistory: variables => { failing('DelegationHistory'); historyReads.push(String(variables.id)); return { issue: { history: { nodes: history.get(String(variables.id)) ?? [] } } } },
     })
     const h = context()
@@ -1600,7 +1607,7 @@ describe('chain', () => {
     let minute = 0
     const at = () => `2026-11-12T10:${String(++minute).padStart(2, '0')}:00.000Z`
     const w = {
-      ...h, stub, kids, epics, foreign, sessions, prompts, tickets, created, activities, completed, failures, hooks, history, delegateReads, historyReads, delegatedReads, gone, autoTicket: true,
+      ...h, stub, kids, epics, foreign, sessions, prompts, tickets, created, activities, completed, failures, hooks, history, removals, removalReads, removal, delegateReads, historyReads, delegatedReads, gone, autoTicket: true,
       redelegate(id: string, actor: Record<string, unknown> | null = { id: OWNER, name: 'Owner', app: false }, epic = 'epic-1', botActor: Record<string, unknown> | null = null) {
         const now = new Date(Math.max(Date.now(), Date.parse(String(history.get(epic)?.at(-1)?.createdAt ?? T0)) + 1)).toISOString()
         Object.assign(epics.get(epic)!, { delegate: VIEWER, updatedAt: now })
@@ -2065,6 +2072,78 @@ describe('chain', () => {
     await undelegated.round()
     expect(undelegated.record()).toMatchObject({ status: 'stopped', reason: 'WEB-10 is no longer delegated to the app' })
     expect(undelegated.received.map(trigger => trigger.meta.kind)).toEqual(['chain', 'chain', 'chain-stop', 'chain-stop'])
+  })
+
+  it('stops the sub-issues the epic started as the person who removed its delegate, once and with one history read, and leaves the others alone', async () => {
+    const w = world(3)
+    w.epic(); w.epic('epic-2', 'WEB-20'); w.kid(2); w.kid(3); w.kid(4); w.kid(5, { epic: 'epic-2' })
+    w.delegate('es1'); await w.round()
+    w.tickets.splice(w.tickets.findIndex(ticket => ticket.origin.triggerId === 'linear:chain:es1:kid-3'), 1)
+    w.autoTicket = false
+    w.delegate('es2', 'epic-2'); await w.round({ parallel: 5 })
+    const own = sessionTrigger(session('s-own', T0, { issue: { ...chainSession('x', w.epics.get('epic-1')!, T0).issue!, id: 'kid-6', identifier: 'WEB-6' } }), VIEWER)!
+    await w.ctx.receive(own)
+    w.tickets.push({ id: 't-own', origin: { triggerId: own.id, triggerIds: [own.id] } })
+    w.kid(6)
+    w.kids.get('kid-4')!.state = 'completed'
+    await w.round()
+    const epicReads = () => w.removalReads.filter(id => id.startsWith('epic-'))
+    expect(epicReads()).toEqual([])
+    w.epics.get('epic-1')!.delegate = null
+    await w.round(); await w.round()
+    expect(new Set(w.received.filter(trigger => trigger.meta.kind === 'chain-stop').map(trigger => `${trigger.id} ${trigger.human} ${trigger.actor.id}`)))
+      .toEqual(new Set([`linear:chain-stop:es1:kid-2 true ${OWNER}`, `linear:chain-stop:es1:kid-3 true ${OWNER}`]))
+    expect(w.received.filter(trigger => trigger.meta.kind === 'chain-stop')).toHaveLength(2)
+    expect(w.record()).toMatchObject({ status: 'stopped', reason: 'WEB-10 is no longer delegated to the app' })
+    expect(w.record('epic-2')).toMatchObject({ status: 'running' })
+    expect(epicReads()).toEqual(['epic-1'])
+  })
+
+  it('goes on, logs why and reads the history once when no person is known to have removed the epic\'s delegate, and stops on a later removal by one', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const cases: [string, (w: ReturnType<typeof world>) => void][] = [
+      ['shows no person', w => w.removals.set('epic-1', [w.removal({ actor: { id: VIEWER, name: 'dsh', app: true } })])],
+      ['shows no person', w => w.removals.set('epic-1', [w.removal({ botActor: { type: 'workflow' } })])],
+      ['shows no person', w => w.removals.set('epic-1', [w.removal({ actor: null })])],
+      ['does not show the change', w => w.removals.set('epic-1', [])],
+      ['does not show the change', w => w.removals.set('epic-1', [w.removal({ createdAt: T0 })])],
+      ['could not be read', w => { w.failures.RemovalHistory = 9 }],
+    ]
+    for (const [why, arrange] of cases) {
+      log.mockClear()
+      const w = world()
+      w.epic(); w.kid(2); w.kid(3); w.kid(4)
+      w.delegate('es1')
+      await w.round(); await w.round()
+      arrange(w)
+      w.epics.get('epic-1')!.delegate = null
+      await w.round()
+      await w.round()
+      expect(w.removalReads).toEqual(['epic-1'])
+      expect(w.received.filter(trigger => trigger.meta.signal === 'stop')).toEqual([])
+      expect(w.record()).toMatchObject({ status: 'running', delegated: false })
+      expect(log.mock.calls.filter(([line]) => String(line).includes('WEB-10 is no longer delegated') && String(line).includes(why))).toHaveLength(1)
+      w.failures.RemovalHistory = 0
+      w.removals.delete('epic-1')
+      w.epics.get('epic-1')!.delegate = VIEWER; await w.round()
+      w.epics.get('epic-1')!.delegate = null; await w.round()
+      expect(w.record()).toMatchObject({ status: 'stopped' })
+    }
+    log.mockRestore()
+  })
+
+  it('finishes a stop for a removed delegate that failed half-way without another history read', async () => {
+    const w = world()
+    w.epic(); w.kid(2); w.kid(3)
+    w.delegate('es1')
+    await w.round(); await w.round()
+    w.epics.get('epic-1')!.delegate = null
+    w.receive.mockImplementationOnce(async () => { throw new Error('locked') })
+    expect((await w.round()).chainFailed).toBe(1)
+    expect(w.record()).toMatchObject({ status: 'running' })
+    await w.round()
+    expect(w.record()).toMatchObject({ status: 'stopped' })
+    expect(w.removalReads).toEqual(['epic-1'])
   })
 
   it('creates one new session for a child started before a crash left it without one', async () => {

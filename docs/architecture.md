@@ -161,7 +161,8 @@ A chain record per epic is stored under `linear-chain:<epic id>`:
 | `reason` | Why the chain stopped. |
 | `team`, `teamKey`, `project`, `projectName` | The epic's team and project when the run started. |
 | `identifier`, `url` | The epic's identifier and page. |
-| `delegated` | The epic was delegated to the app. Only then does losing the delegation stop the chain. |
+| `delegated` | The epic was delegated to the app. Only then does a person's removal of it stop the chain; after any other removal this turns false and the chain goes on. |
+| `seen`, `removedBy` | When the epic was last seen delegated to the app, and the person who removed it since. |
 | `children` | The sub-issues seen at the last read. |
 | `delegation` | When a re-delegation started the run. A new session on the epic within 2 minutes joins that run. |
 | `waiting` | The sub-issues the last "Waiting for …" notice named. |

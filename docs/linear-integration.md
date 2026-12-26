@@ -46,7 +46,7 @@ The credential files are read on every token request.
 | `IssueContext` | parent with its creator, first 30 sub-issues with state; partial answers accepted | The context header and epic detection. | Once per new session Trigger, per started sub-issue, per re-delegation candidate, and per non-stop prompt on a delegated Issue without a running chain or open ticket. |
 | `EpicCheck` | states of the first 30 sub-issues | Whether a prompt's Issue has open sub-issues. | Per prompt on an Issue without an open ticket or active chain, unless `IssueContext` was read for it. |
 | `issues` filtered by `id in` | delegate, state, `completedAt`, `canceledAt` | Undelegation and closed Issues. 50 Issues per request. | At most every 30 seconds, while tickets that started on Linear are open or their Issues are watched for a close. |
-| `issue.history` (`fromDelegate`, `toDelegate`) | last 50 entries | Who removed the delegation. | Per detected undelegation. |
+| `RemovalHistory` (`fromDelegate`, `toDelegate`) | last 50 entries, actor `app`, `botActor` | Who removed the delegation, and for an epic whether a person did. | Per detected undelegation of a ticket's Issue or of an epic with a running chain. |
 | `DelegatedIssues` filtered by `delegate`, `updatedAt` | `id`, 50 per page | Re-delegated Issues. | At most every 30 seconds. |
 | `DelegationHistory` | last 50 entries, actor `app`, `botActor` | Who delegated the Issue again, and whether a person did. | Per re-delegation candidate. |
 | `ChainRead` | epic state and delegate, first 30 sub-issues with state, assignee, `subIssueSortOrder`, first 20 inverse relations | Advancing a chain. | Per running chain, at most every 30 seconds. |
@@ -84,7 +84,7 @@ Each activity id is a deterministic UUID in v4 layout, derived from a seed such 
 | An Issue context error on a chain sub-issue | The sub-issue is taken in without context. |
 | A pull request link, Issue completion or progress message error | Retried each round for up to 24 hours after the first failure, counted in health as "pull request links, Issue completions or progress messages failing". Then given up with a log line. A progress message is retried at growing intervals, from 10 seconds up to 5 minutes; a question or a changed state goes out in the next round. |
 | Any other error while showing progress | Counted in health as "progress not shown in sessions". It comes last in the round, so stops and chains are handled first. |
-| Any error on the team list, an `issues` chunk, or an undelegation history read | Swallowed. The round goes on: teams are reported unverified, the chunk waits for the next check, or the stop is unattributed. |
+| Any error on the team list, an `issues` chunk, or an undelegation history read | Swallowed. The round goes on: teams are reported unverified, the chunk waits for the next check, or a ticket's stop is unattributed and an epic's chain goes on, with a log line. |
 | Any error while advancing a chain or checking re-delegation | Counted in health as "sub-issue chains not advanced". The round goes on. |
 
 ## Session states
