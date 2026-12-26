@@ -27,7 +27,7 @@ export function apply(ctx: PluginContext): void {
   }
   const client = new LinearClient(() => config())
   const waker = new Waker()
-  const kind = linearKind(client)
+  const kind = linearKind(client, id => source?.tickets.get(id))
   ctx.effect(() => orchestrator.sources.register(kind), 'linear: source kind')
   ctx.effect(() => {
     const context = source = orchestrator.context(kind)

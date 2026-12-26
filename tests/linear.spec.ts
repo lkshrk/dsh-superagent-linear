@@ -3372,7 +3372,7 @@ describe('progress', () => {
     h.ctx.tickets.open = () => tickets.filter(ticket => !ticket.ended)
     h.ctx.tickets.changed = (_after, limit) => ({ items: changes.splice(0, limit), next: { at: T0, id: 'x' } })
     h.ctx.tickets.queue = () => queue
-    return { ...h, said, failures, hooks, tries: () => tries, threads, tickets,
+    return { ...h, client: stub.client, said, failures, hooks, tries: () => tries, threads, tickets,
       ticket(id = 't1', triggerId = origin.id): Ticket { const ticket: Ticket = { id, origin: { triggerId, triggerIds: [triggerId] } }; tickets.push(ticket); return ticket },
       async round(ticket?: Ticket, stage?: TicketStage, waiting: string[] = []) {
         if (ticket && stage) changes = [{ ticket, stage }]
@@ -3414,6 +3414,74 @@ describe('progress', () => {
     expect((await w.round(ticket, WORKING)).said).toEqual([])
     expect((await w.round(ticket, person('answer'))).said).toEqual([['elicitation', 'The worker finished with its default and now waits for your answer: Blue or green?\n\nIts default: Blue']])
     expect((await w.round(ticket, person('answer'))).said).toEqual([])
+  })
+
+  describe('a question with a default whose turn ended before dsh-superagent sent it', () => {
+    const ELICITED = ['elicitation', 'The worker finished with its default and now waits for your answer: Blue or green?\n\nIts default: Blue']
+    async function ended() {
+      const w = progressing()
+      await w.round()
+      const ticket = w.ticket()
+      await w.round(ticket, WORKING)
+      ticket.attention = { id: 'a1', question: 'Blue or green?', default: 'Blue' }
+      ticket.assignments = [{ report: { state: 'waiting', at: '2026-11-12T10:01:00.000Z' } }]
+      const message: OutboundMessage = { id: 'reply-1', kind: 'reply', text: 'Blue or green? Unless told otherwise, Blue', ticketId: ticket.id, question: 'waits',
+        channel: { source: 'linear', thread: 'linear:issue:issue-1', address: { session: 's1' } } }
+      const kind = linearKind(w.client, id => w.ctx.tickets.get(id))
+      return { w, ticket, send: (question: OutboundMessage['question'] = 'waits') => kind.channel!.send({}, { ...message, question }),
+        elicited: () => w.said.filter(item => item.type === 'elicitation').length }
+    }
+
+    it('asks once, whichever of the two messages comes first', async () => {
+      const shown = await ended()
+      expect((await shown.w.round(shown.ticket, person('answer'))).said).toEqual([ELICITED])
+      expect(await shown.send()).toBe('sent')
+      expect(shown.elicited()).toBe(1)
+      const sent = await ended()
+      expect(await sent.send()).toBe('sent')
+      const { round, said } = await sent.w.round(sent.ticket, person('answer'))
+      expect([said, round.followFailed]).toEqual([[], 0])
+      expect(sent.elicited()).toBe(1)
+    })
+
+    it('still asks when the turn ends after the question went out, and each time a later turn leaves it open', async () => {
+      const { w, ticket, send } = await ended()
+      expect(await send('continues')).toBe('sent')
+      expect((await w.round(ticket, person('answer'))).said).toEqual([ELICITED])
+      await w.round(ticket, WORKING)
+      expect((await w.round(ticket, person('answer'))).said).toEqual([ELICITED])
+    })
+
+    it('asks again after an unrelated reply that came before the question was shown', async () => {
+      const { w, ticket, send } = await ended()
+      await send()
+      const start = w.ctx.triggers.get(ticket.origin.triggerId)!
+      await w.ctx.receive({ ...start, id: 'p1', at: '2026-11-12T10:02:00.000Z', text: 'By the way', meta: {} })
+      ticket.inputs = [{ kind: 'trigger', triggerId: 'p1', at: '2026-11-12T10:02:00.000Z', human: true }]
+      expect((await w.round(ticket, person('answer'))).said).toEqual([])
+      ticket.assignments = [{ report: { state: 'waiting', at: '2026-11-12T10:03:00.000Z' } }]
+      expect((await w.round(ticket, person('answer'))).said).toEqual([ELICITED])
+    })
+
+    it('asks again after a blocked worker went on, though the question went out while it was blocked', async () => {
+      const { w, ticket, send } = await ended()
+      ticket.assignments = [{ report: { state: 'blocked', at: '2026-11-12T10:01:00.000Z' } }]
+      await w.round(ticket, person('blocked'))
+      await send()
+      await w.round(ticket, WORKING)
+      ticket.assignments = [{ report: { state: 'waiting', at: '2026-11-12T10:02:00.000Z' } }]
+      expect((await w.round(ticket, person('answer'))).said).toEqual([ELICITED])
+    })
+
+    it('asks another question that follows it', async () => {
+      const { w, ticket, send, elicited } = await ended()
+      await w.round(ticket, person('answer'))
+      await w.round(ticket, WORKING)
+      ticket.attention = { id: 'a2', question: 'Big or small?', default: 'Big' }
+      await send()
+      expect((await w.round(ticket, person('answer'))).said).toEqual([])
+      expect(elicited()).toBe(2)
+    })
   })
 
   it('says once that the pull request opened and that CI finished on each head, holds both behind a question, and keeps a finished turn finished', async () => {
@@ -3954,6 +4022,21 @@ describe('plugin', () => {
     for (const dispose of effects) await dispose()
     expect(unregister).toHaveBeenCalled()
     expect(h.ctx.report).toHaveBeenCalledWith('linear', { state: 'paused', detail: 'Waiting for the deployment check' })
+  })
+
+  it('finds the ticket of a question it sends', async () => {
+    const ids: unknown[] = []
+    const stub = linear({ agentActivityCreate: variables => { ids.push((variables.input as { id: string }).id); return { agentActivityCreate: { success: true } } } })
+    vi.stubGlobal('fetch', stub.fetcher)
+    try {
+      const register = vi.fn((_kind: ReturnType<typeof linearKind>) => () => {})
+      const h = context({ tickets: [{ id: 't1', origin: { triggerId: 'x', triggerIds: ['x'] }, attention: { id: 'a1', question: 'Blue?', default: 'Blue' },
+        assignments: [{ report: { state: 'waiting', at: '2026-11-12T10:01:00.000Z' } }] }] })
+      apply({ orchestrator: { sources: { register: kind => register(kind as ReturnType<typeof linearKind>) }, context: () => ({ ...h.ctx, configured: () => false }) }, effect: execute => { execute() } })
+      await register.mock.calls[0]![0].channel!.send({}, { id: 'reply-1', kind: 'reply', text: 'Blue?', ticketId: 't1', question: 'waits',
+        channel: { source: 'linear', thread: 'x', address: { session: 's1' } } })
+      expect(ids).toEqual([stableUuid('question:t1:a1')])
+    } finally { vi.unstubAllGlobals() }
   })
 
   it('serves the webhook without a sign-in, since Linear authenticates by signature', () => {

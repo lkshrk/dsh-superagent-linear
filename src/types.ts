@@ -25,7 +25,7 @@ export type Health = { state: 'starting' | 'ready' | 'paused' | 'error'; detail:
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
 export interface Ticket { id: string; follows?: Follow[]; origin: { triggerId: string; triggerIds: string[] }; execution?: { repository?: string }
   ended?: { at: string }; issueClosed?: string; attention?: { id?: string; question: string; default?: string; triggerId?: string }
-  assignments?: { report?: { at: string } }[]; inputs?: { kind: string; triggerId?: string; at: string; human?: true; context?: true }[] }
+  assignments?: { report?: { at: string; state?: string } }[]; inputs?: { kind: string; triggerId?: string; at: string; human?: true; context?: true }[] }
 export interface Thread { meta: Record<string, unknown> }
 export type TicketStage = { stage: 'person'; action: string } | { stage: 'working'; action?: string } | { stage: 'idle' } | { stage: 'ended' }
 export interface TicketCursor { at: string; id: string }
