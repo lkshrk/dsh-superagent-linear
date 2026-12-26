@@ -1512,7 +1512,7 @@ describe('chain', () => {
     const activities: { session: string; type: string; body: string }[] = []
     const completed: string[] = []
     const failures: Record<string, number> = {}
-    const hooks: { complete?: (id: string) => void } = {}
+    const hooks: { complete?: (id: string) => void; details?: (id: string) => void } = {}
     const history = new Map<string, Record<string, unknown>[]>()
     const removals = new Map<string, Record<string, unknown>[]>(), removalReads: string[] = []
     const removal = (fields: Record<string, unknown> = {}) => ({ id: 'removed', createdAt: new Date().toISOString(),
@@ -1560,6 +1560,7 @@ describe('chain', () => {
               pageInfo: { hasNextPage: relationsMore } } })), pageInfo: { hasNextPage: epic.more } } } }
       },
       ChainChild: variables => {
+        hooks.details?.(String(variables.id))
         const epic = epics.get(String(variables.id))
         if (gone.has(String(variables.id))) throw Object.assign(new Error('Entity not found'), { code: 'NOT_FOUND' })
         if (epic) return { issue: { ...chainSession('x', epic, T0).issue!, state: { type: epic.state }, labels: { nodes: (epic.labels ?? []).map(labelNode) } } }
@@ -2839,6 +2840,22 @@ describe('chain', () => {
       expect(plans(w)).toHaveLength(2)
       expect(w.chainTriggers()).toHaveLength(4)
       expect(w.historyReads).toEqual(['epic-1', 'epic-1'])
+    })
+
+    it('stops the run at once when the delegate is removed again before the epic\'s details are read, and leaves a sub-issue delegated on its own', async () => {
+      for (const actor of [{ id: OWNER, name: 'Owner', app: false }, { id: 'other-app', name: 'Other', app: true }]) {
+        const w = await stoppedChain()
+        const own = sessionTrigger(session('s-own', T0, { issue: { ...chainSession('x', w.epics.get('epic-1')!, T0).issue!, id: 'kid-2', identifier: 'WEB-2' } }), VIEWER)!
+        await w.ctx.receive(own)
+        w.tickets.push({ id: 't-own', origin: { triggerId: own.id, triggerIds: [own.id] } })
+        const before = w.received.length
+        w.removals.set('epic-1', [w.removal({ actor })])
+        w.redelegate('h1')
+        w.hooks.details = id => { if (id === 'epic-1') w.epics.get(id)!.delegate = null }
+        await w.round(); await w.round()
+        expect(w.record()).toMatchObject({ run: 'h1', status: 'stopped', reason: 'WEB-10 is no longer delegated to the app' })
+        expect(w.received.slice(before)).toEqual([])
+      }
     })
 
     it('starts from a chain record the Source holds no other state for, as one from before the watch existed', async () => {
