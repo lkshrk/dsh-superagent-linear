@@ -3787,6 +3787,42 @@ describe('progress', () => {
       expect((await w.round(ticket, WORKING)).said).toEqual([['thought', 'Working again.']])
     })
 
+    it('reminds of an unanswered question after four hours and after a day, once each', async () => {
+      const REMINDER = ['elicitation', 'Reminder: the worker still waits for your answer: Blue or green?']
+      vi.useFakeTimers({ toFake: ['Date'] })
+      try {
+        const { w } = await asking({ triggerId: 'raised' })
+        const asked = Date.now()
+        const after = (hours: number) => { vi.setSystemTime(asked + hours * 3_600_000) }
+        after(3.9)
+        expect((await w.round()).said).toEqual([])
+        after(4.1)
+        w.failures.count = 1
+        expect((await w.round()).said).toEqual([])
+        expect((await w.round()).said).toEqual([REMINDER])
+        expect(w.said.at(-1)!.session).toBe('s2')
+        expect((await w.round()).said).toEqual([])
+        after(25)
+        expect((await w.round()).said).toEqual([REMINDER])
+        after(80)
+        expect((await w.round()).said).toEqual([])
+      } finally { vi.useRealTimers() }
+    })
+    it('reminds once of a question that waited a day while no round ran, and never of an answered one', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      try {
+        const open = await asking()
+        vi.setSystemTime(Date.now() + 30 * 3_600_000)
+        expect((await open.w.round()).said).toHaveLength(1)
+        expect((await open.w.round()).said).toEqual([])
+        const { w, ticket, says } = await asking()
+        await says('p1', 'signal', 'Green')
+        ticket.inputs!.push(input('p1', LATER))
+        vi.setSystemTime(Date.now() + 30 * 3_600_000)
+        expect((await w.round(ticket, person('answer'))).said).toEqual([['thought', 'The question was answered in Signal: Green']])
+      } finally { vi.useRealTimers() }
+    })
+
     it('says it in the session whose message raised the question, and not for one raised outside Linear', async () => {
       for (const [source, sessions] of [['linear', ['s2']], ['github', []]] as const) {
         const { w, ticket, says } = await asking({ triggerId: 'raised' }, source)

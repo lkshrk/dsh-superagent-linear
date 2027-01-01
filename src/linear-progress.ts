@@ -9,13 +9,15 @@ const ANSWER_LIMIT = 200
 /** Someone who saw the question writes later than this; less can be a message from before it, by a clock that is ahead. */
 const ANSWER_AFTER_MS = 5000
 const SOURCE_NAMES: Record<string, string> = { github: 'GitHub', signal: 'Signal', feishu: 'Feishu' }
+/** How long a question waits before each reminder of it. */
+const REMIND_AFTER_MS = [4 * 3_600_000, 24 * 3_600_000]
 const RETRY_MAX_MS = 5 * 60_000
 /** The first retry comes with the next round; from then on the wait doubles. */
 const retryDelay = (failures: number) => failures < 2 ? 0 : Math.min(10_000 * 2 ** (failures - 1), RETRY_MAX_MS)
 
 type Shown = 'queued' | 'working' | 'asking' | 'stuck' | 'review'
-/** `question` is the last one asked in Linear, `settled` with the time its answer came in. `since` and `step` number the activities; `asked` is the shared activity this Source last asked a question with. `pulls` lists the Threads announced as opened, `checks` the commit and CI outcome announced, by Thread. */
-export interface Progress { since: string; step: number; stage?: TicketStage; shown?: Shown; started?: boolean; pulls: string[]; checks: Record<string, string>; question?: { id: string; at: string; session?: string; settled?: string }; retry?: { seed: string; count: number; at: string }; asked?: string }
+/** `question` is the last one asked in Linear, `settled` with the time its answer came in `waits` since when it is shown as open and `reminded` the number of reminders due so far. `since` and `step` number the activities; `asked` is the shared activity this Source last asked a question with. `pulls` lists the Threads announced as opened, `checks` the commit and CI outcome announced, by Thread. */
+export interface Progress { since: string; step: number; stage?: TicketStage; shown?: Shown; started?: boolean; pulls: string[]; checks: Record<string, string>; question?: { id: string; at: string; session?: string; settled?: string; waits?: string; reminded?: number }; retry?: { seed: string; count: number; at: string }; asked?: string }
 
 function shownFor(stage: TicketStage | undefined, position: number): Shown | undefined {
   if (position > 0) return 'queued'
@@ -182,6 +184,17 @@ export async function showProgress(ctx: SourceContext, client: LinearClient, rou
       progress.step++
       if (shown !== 'queued') progress.started = true
       save()
+    }
+    const open = progress.question
+    if (progress.shown === 'asking' && open && !open.settled && ticket.attention?.id === open.id) {
+      if (!open.waits) { open.waits = now; save() }
+      const waited = Date.now() - Date.parse(open.waits)
+      const due = REMIND_AFTER_MS.filter(after => waited >= after).length
+      if (due > (open.reminded ?? 0)) {
+        if (!await post(`remind:${open.id}:${open.at}:${due}`, { type: 'elicitation', body: `Reminder: the worker still waits for your answer: ${ticket.attention.question}` }, false, open.session)) continue
+        open.reminded = due
+        save()
+      }
     }
     // Linear takes a session's state from its last activity: news must not cover a question, nor reopen a finished turn.
     if (!progress.stage || progress.shown === 'asking' || progress.shown === 'stuck') continue

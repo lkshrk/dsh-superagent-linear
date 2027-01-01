@@ -110,6 +110,7 @@ The mapping from activity to state follows Linear's description of the activity 
 | Its worker started | "Started.", a `thought` | `tickets.changed` |
 | Its worker goes on after a question, a blocked, failed or ready report, or the queue | "Working again.", a `thought` | `tickets.changed` |
 | Its worker went on with a question's default and ended its turn unanswered | An `elicitation` that repeats the question and names the default, in the session of the message that raised it, else where the ticket started | `tickets.changed`, `attention.default` on the ticket |
+| A question shown as open stayed unanswered for 4 hours, and again for 24 hours | An `elicitation` that repeats the question, in the session it was asked in | `tickets.changed` |
 | A question asked in Linear was answered in another Source, such as Signal | "The question was answered in Signal: …" with the first 200 characters of the answer, a `thought`, in the session that asked, so that it no longer waits for input | `tickets.changed`, `inputs` and `assignments` on the ticket |
 | Its worker is blocked or failed, without a question | An `error` that asks the person to write in the session | `tickets.changed` |
 | It opened a pull request | "Opened Pull request #12." with a link | `tickets.changed` |
